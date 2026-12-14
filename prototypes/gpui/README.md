@@ -41,6 +41,8 @@ From PowerShell in the extracted folder, run the audio smoke test with the bundl
 
 For an automated smoke test in a graphical session, pass `--smoke-test` and optionally a short audio file. This closes the main window programmatically, triggers playback one second later, opens the mini-player, and waits for the audio queue to drain. It checks the application and decoder path. Audibility, focus, and tray interaction need the manual checks above.
 
+GitHub Actions attempts the smoke test after uploading the Windows artifact. If the runner reports that it has no default audio device, the run summary records the playback check as skipped. Use the Windows checklist to verify playback and desktop behavior on a machine with audio output.
+
 ```sh
 cargo +1.100.1 run --locked --manifest-path prototypes/gpui/Cargo.toml -- --smoke-test
 ```

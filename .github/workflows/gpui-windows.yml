@@ -37,4 +37,15 @@ jobs:
 
       - name: Smoke test scheduled playback
         timeout-minutes: 2
-        run: .\prototypes\gpui\target\x86_64-pc-windows-msvc\debug\siputar-gpui-prototype.exe --smoke-test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exe = '.\prototypes\gpui\target\x86_64-pc-windows-msvc\debug\siputar-gpui-prototype.exe'
+          $output = & $exe --smoke-test 2>&1 | ForEach-Object { $_.ToString() }
+          $exitCode = $LASTEXITCODE
+          $output | Write-Host
+
+          if ($exitCode -eq 1 -and $output -contains 'Playback failed: Opening default audio device: NoDevice') {
+            'Playback smoke test skipped because the runner has no default audio output device.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          exit $exitCode
