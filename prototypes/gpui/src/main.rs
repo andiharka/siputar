@@ -247,7 +247,7 @@ fn set_topmost(window: &Window) -> Result<()> {
         },
     };
 
-    let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
         return Err(anyhow!("Expected a Win32 window"));
     };
     // GPUI's floating window has normal Win32 window furniture. Promote it without activation.
