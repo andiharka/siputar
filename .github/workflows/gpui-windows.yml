@@ -1,0 +1,36 @@
+name: GPUI Windows Prototype
+
+on:
+  push:
+    branches:
+      - codex/gpui-experiment
+    paths:
+      - .github/workflows/gpui-windows.yml
+      - prototypes/gpui/**
+      - src-tauri/icons/tray-active.png
+      - 'static/media/Tritone Chime.mp3'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --no-self-update
+
+      - name: Build Windows executable
+        run: cargo +1.100.1-x86_64-pc-windows-msvc build --locked --target x86_64-pc-windows-msvc --manifest-path prototypes/gpui/Cargo.toml
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: siputar-gpui-windows-x64
+          path: prototypes/gpui/target/x86_64-pc-windows-msvc/debug/siputar-gpui-prototype.exe
+          if-no-files-found: error
