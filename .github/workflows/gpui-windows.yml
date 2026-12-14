@@ -34,3 +34,7 @@ jobs:
           name: siputar-gpui-windows-x64
           path: prototypes/gpui/target/x86_64-pc-windows-msvc/debug/siputar-gpui-prototype.exe
           if-no-files-found: error
+
+      - name: Smoke test scheduled playback
+        timeout-minutes: 2
+        run: .\prototypes\gpui\target\x86_64-pc-windows-msvc\debug\siputar-gpui-prototype.exe --smoke-test

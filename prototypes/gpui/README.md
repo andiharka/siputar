@@ -22,12 +22,22 @@ With a local WAV or MP3, pass the path after `--`. The default source is SIPUTAR
 cargo +1.100.1 run --locked --manifest-path prototypes/gpui/Cargo.toml -- "C:\Announcements\bell.wav"
 ```
 
-## Verify the prototype
+## Test on a Windows PC
 
-1. Choose **Schedule in 30s** and close the main window. With another app focused, listen for the audio and check that the mini-player appears above that app without moving keyboard focus.
-2. Use **Open SIPUTAR** from the tray to reopen the main window. On macOS, look for the icon in the menu bar. On Windows, check the notification area, including its overflow menu.
-3. Try **Pause**, **Resume**, and **Stop** with a longer clip. Stop a pending schedule and wait past its due time to confirm it stays canceled. Repeat using Tab and Enter.
-4. Run a short clip after a long idle period and after reconnecting the default audio device. Check the actual speaker output, including the start and tail of the clip.
+1. **Launch and play.** Extract and run the `.exe`, then click **Play now**. The bundled chime should be audible from start to finish on the intended speaker.
+2. **Schedule from the tray.** Click **Schedule in 30s**, close the main window with **X**, then type in Notepad. After 30 seconds, listen for exactly one chime. The mini-player should appear above Notepad while keystrokes still go to Notepad.
+3. **Reopen and quit.** Find SIPUTAR in the notification area, including its overflow menu. Click **Open SIPUTAR**, then close it again and choose **Quit** from the tray. The icon and windows should go away.
+4. **Playback controls.** Launch with a longer WAV or MP3. Try **Pause**, **Resume**, and **Stop**. Pause should silence the clip and resume should continue from the same spot. Repeat using Tab and Enter.
+5. **Cancel and recover.** Schedule a clip, press **Stop**, and wait past 30 seconds. It should stay silent. Then reconnect the default audio device and play again. Check the beginning and end of the clip.
+
+From PowerShell in the extracted folder, run the audio smoke test with the bundled chime or a short WAV. To try controls interactively with a longer file, use the same command without `--smoke-test`.
+
+```powershell
+.\siputar-gpui-prototype.exe --smoke-test
+.\siputar-gpui-prototype.exe --smoke-test "C:\Announcements\short test.wav"
+```
+
+## Automated smoke test
 
 For an automated smoke test in a graphical session, pass `--smoke-test` and optionally a short audio file. This closes the main window programmatically, triggers playback one second later, opens the mini-player, and waits for the audio queue to drain. It checks the application and decoder path. Audibility, focus, and tray interaction need the manual checks above.
 
