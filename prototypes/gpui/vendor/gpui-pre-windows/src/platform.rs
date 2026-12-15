@@ -386,26 +386,21 @@ impl WindowsPlatform {
     }
 
     /// Connects in the initial windowing mode, before the app finishes launching.
-    ///
-    /// # Panics
-    ///
-    /// Panics if DirectX can't be initialized, since the app can't start. Starts headless if this
-    /// process can't show windows, for example when started over SSH.
-    fn connect_initially(&self) {
+    /// Starts headless if the process can't show windows, for example when started over SSH.
+    fn connect_initially(&self) -> Result<()> {
         let request = self
             .initial_windowing
             .borrow_mut()
             .take()
             .unwrap_or_else(|| WindowingRequest::Windowed(GraphicalEnvironment::detect()));
         let WindowingRequest::Windowed(environment) = request else {
-            return;
+            return Ok(());
         };
         if let Err(error) = check_can_show_windows(&environment) {
             log::info!("starting headless: {error:#}");
-            return;
+            return Ok(());
         }
         self.attach_gpu()
-            .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
     }
 
     /// Creates the DirectX devices that windows draw with, and starts vsync.
@@ -573,8 +568,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        if !self.headless {
-            self.connect_initially();
+        if !self.headless
+            && let Err(error) = self.connect_initially()
+        {
+            eprintln!("Unable to start Windows graphics: {error:#}");
+            std::process::exit(1);
         }
         on_finish_launching();
 

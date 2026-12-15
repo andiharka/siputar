@@ -52,8 +52,11 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $exe = '.\siputar-gpui-prototype.exe'
-          foreach ($mode in 'Default', 'DirectWrite 4') {
-            $env:SIPUTAR_TEST_DIRECTWRITE4 = if ($mode -eq 'DirectWrite 4') { '1' } else { '0' }
+          foreach ($mode in 'Default', 'Windows 10 compatibility') {
+            $legacy = $mode -eq 'Windows 10 compatibility'
+            $env:SIPUTAR_TEST_DIRECTWRITE4 = if ($legacy) { '1' } else { '0' }
+            $env:SIPUTAR_TEST_DXGI2 = $env:SIPUTAR_TEST_DIRECTWRITE4
+            $expectedFactory = if ($legacy) { 'Using DXGI Factory 2' } else { 'Using DXGI Factory 6' }
             Write-Host "Testing $mode"
             $output = & $exe --smoke-test 2>&1 | ForEach-Object { $_.ToString() }
             $exitCode = $LASTEXITCODE
@@ -68,7 +71,10 @@ jobs:
             if ($output -notcontains 'Measured a system UI glyph') {
               throw "$mode did not measure a system UI glyph."
             }
-            if ($mode -eq 'DirectWrite 4' -and $output -notcontains 'Using DirectWrite 4 system fonts') {
+            if ($output -notcontains $expectedFactory) {
+              throw "$mode did not initialize the expected DXGI factory."
+            }
+            if ($legacy -and $output -notcontains 'Using DirectWrite 4 system fonts') {
               throw 'The DirectWrite 4 fallback was not exercised.'
             }
           }

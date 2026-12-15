@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::HMODULE,
+    Foundation::{E_NOINTERFACE, HMODULE},
     Graphics::{
         Direct3D::{
             D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
@@ -15,7 +15,7 @@ use windows::Win32::{
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory2,
+            IDXGIAdapter1, IDXGIFactory2, IDXGIFactory6,
         },
     },
 };
@@ -99,8 +99,23 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory2> {
         );
         DXGI_CREATE_FACTORY_FLAGS::default()
     };
-    // The renderer only needs Factory2 methods, which are available on Windows 10 1607.
-    unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
+    if std::env::var("SIPUTAR_TEST_DXGI2").as_deref() != Ok("1") {
+        match unsafe { CreateDXGIFactory2::<IDXGIFactory6>(factory_flag) } {
+            Ok(factory) => {
+                // Keep the shared renderer on the Factory2 methods supported by both factories.
+                let factory = factory.cast::<IDXGIFactory2>()?;
+                println!("Using DXGI Factory 6");
+                return Ok(factory);
+            }
+            Err(error) if error.code() == E_NOINTERFACE => {}
+            Err(error) => return Err(error).context("Creating IDXGIFactory6"),
+        }
+    }
+
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory2>(factory_flag) }
+        .context("Creating compatible IDXGIFactory2")?;
+    println!("Using DXGI Factory 2");
+    Ok(factory)
 }
 
 #[inline]

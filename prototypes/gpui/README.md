@@ -8,7 +8,7 @@ Push `codex/gpui-experiment` to GitHub to start **GPUI Windows Prototype**. The 
 
 Open the successful run and download **siputar-gpui-windows-x64** under **Artifacts**. Extract `siputar-gpui-prototype.exe` and send it to the Windows tester. Rust and Cargo are only needed to build from source. The release `.exe` embeds the DirectX shaders, sample chime, and tray icon.
 
-The Windows text backend falls back to system fonts through DirectWrite 4 on Windows 10 version 1607 (build 14393). Windows releases with DirectWrite 5 keep GPUI's custom font support.
+On Windows 10 version 1607 (build 14393), the prototype can use DirectWrite 4 system fonts and DXGI Factory 2. It prefers DirectWrite 5 and DXGI Factory 6 on Windows releases that support them.
 
 ## Run from the repository root
 
@@ -43,7 +43,7 @@ From PowerShell in the extracted folder, run the audio smoke test with the bundl
 
 For an automated smoke test in a graphical session, pass `--smoke-test` and optionally a short audio file. This closes the main window programmatically, triggers playback one second later, opens the mini-player, and waits for the audio queue to drain. It checks the application and decoder path. Audibility, focus, and tray interaction need the manual checks above.
 
-GitHub Actions runs the smoke test from the staged release folder with both the default and DirectWrite 4 font paths. Each run measures a system font glyph before attempting playback. If the runner reports that it has no default audio device, the run summary records the playback check as skipped and the build still uploads the artifact. Use the Windows checklist to verify playback and desktop behavior on the target machine.
+GitHub Actions runs the smoke test from the staged release folder using the default graphics and font paths, then forces DXGI Factory 2 and DirectWrite 4. Each run measures a system font glyph before attempting playback. If the runner reports that it has no default audio device, the run summary records the playback check as skipped and the build still uploads the artifact. Use the Windows checklist to verify playback and desktop behavior on the target machine.
 
 ```sh
 cargo +1.100.1 run --locked --manifest-path prototypes/gpui/Cargo.toml -- --smoke-test
