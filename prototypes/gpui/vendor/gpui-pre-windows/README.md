@@ -4,5 +4,6 @@ Source from `gpui-pre-windows` 0.3.14, a crates.io snapshot of Zed at `f126950f9
 
 - `src/direct_write.rs` uses system fonts through `IDWriteFactory4` if `IDWriteFactory5` is unavailable. The custom font loader remains available through `IDWriteFactory5`.
 - `src/destination_list.rs` finds the end of the UTF-16 description within the existing buffer. This removes the dependency on `icuuc.dll`.
+- `src/directx_devices.rs` and `src/directx_renderer.rs` use `IDXGIFactory2` for adapter enumeration and swap-chain creation. That interface is available on Windows 10 version 1607.
 
 The experiment CI sets `SIPUTAR_TEST_DIRECTWRITE4=1` to exercise startup and text measurement with the system-font fallback. This also runs on a newer Windows host.
