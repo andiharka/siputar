@@ -6,11 +6,11 @@ This standalone Windows and macOS executable tests whether scheduled audio, a tr
 
 Push `codex/gpui-experiment` to GitHub to start **GPUI Windows Prototype**. The workflow builds an x64 `.exe` when the workflow, prototype, or its embedded Windows assets change on that branch. Open the run in **Actions → GPUI Windows Prototype**. Use **Re-run all jobs** on an existing run to rebuild the same commit.
 
-Open the successful run and download **siputar-gpui-windows-x64** under **Artifacts**. Extract `siputar-gpui-prototype.exe` and send it to the Windows tester. Rust and Cargo are only needed to build from source. The sample chime and tray icon are embedded in the `.exe`.
+Open the successful run and download **siputar-gpui-windows-x64** under **Artifacts**. Extract `siputar-gpui-prototype.exe` and send it to the Windows tester. Rust and Cargo are only needed to build from source. The release `.exe` embeds the DirectX shaders, sample chime, and tray icon.
 
 ## Run from the repository root
 
-Use Rust 1.95 or newer and the platform’s native build tools. The commands below use Rust 1.100.1. On Windows, use the MSVC toolchain with the Windows SDK. On macOS, select Xcode for the SDK. The prototype compiles Metal shaders at runtime.
+Use Rust 1.95 or newer and the platform’s native build tools. The commands below use Rust 1.100.1. On Windows, use the MSVC toolchain with the Windows SDK. Use a release build to share the Windows `.exe`, since GPUI debug builds read shader sources from the build machine. On macOS, select Xcode for the SDK. The prototype compiles Metal shaders at runtime.
 
 ```sh
 cargo +1.100.1 run --locked --manifest-path prototypes/gpui/Cargo.toml
@@ -41,7 +41,7 @@ From PowerShell in the extracted folder, run the audio smoke test with the bundl
 
 For an automated smoke test in a graphical session, pass `--smoke-test` and optionally a short audio file. This closes the main window programmatically, triggers playback one second later, opens the mini-player, and waits for the audio queue to drain. It checks the application and decoder path. Audibility, focus, and tray interaction need the manual checks above.
 
-GitHub Actions attempts the smoke test after uploading the Windows artifact. If the runner reports that it has no default audio device, the run summary records the playback check as skipped. Use the Windows checklist to verify playback and desktop behavior on a machine with audio output.
+GitHub Actions runs the smoke test from the staged release folder. If the runner reports that it has no default audio device, the run summary records the playback check as skipped and the build still uploads the artifact. Use the Windows checklist to verify playback and desktop behavior on a machine with audio output.
 
 ```sh
 cargo +1.100.1 run --locked --manifest-path prototypes/gpui/Cargo.toml -- --smoke-test

@@ -16,6 +16,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    env:
+      WINDOWS_EXE: prototypes/gpui/target/x86_64-pc-windows-msvc/release/siputar-gpui-prototype.exe
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -26,20 +28,31 @@ jobs:
         run: rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --no-self-update
 
       - name: Build Windows executable
-        run: cargo +1.100.1-x86_64-pc-windows-msvc build --locked --target x86_64-pc-windows-msvc --manifest-path prototypes/gpui/Cargo.toml
+        run: cargo +1.100.1-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --manifest-path prototypes/gpui/Cargo.toml
 
-      - name: Upload Windows executable
-        uses: actions/upload-artifact@v7
-        with:
-          name: siputar-gpui-windows-x64
-          path: prototypes/gpui/target/x86_64-pc-windows-msvc/debug/siputar-gpui-prototype.exe
-          if-no-files-found: error
+      - name: Verify and stage portable executable
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $imports = & $dumpbin /dependents $env:WINDOWS_EXE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $imports | Write-Host
+
+          $startupImports = (($imports -join "`n") -split 'Image has the following delay load dependencies:', 2)[0]
+          if ($startupImports -match '(?im)^\s*(icuuc|d3dcompiler_47)\.dll\s*$') {
+            throw 'The portable executable still loads ICU or the shader compiler at startup.'
+          }
+
+          $portable = Join-Path $env:RUNNER_TEMP 'siputar-gpui-windows-x64'
+          New-Item -ItemType Directory -Path $portable -Force | Out-Null
+          Copy-Item -LiteralPath $env:WINDOWS_EXE -Destination $portable
 
       - name: Smoke test scheduled playback
         timeout-minutes: 2
+        working-directory: ${{ runner.temp }}/siputar-gpui-windows-x64
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $exe = '.\prototypes\gpui\target\x86_64-pc-windows-msvc\debug\siputar-gpui-prototype.exe'
+          $exe = '.\siputar-gpui-prototype.exe'
           $output = & $exe --smoke-test 2>&1 | ForEach-Object { $_.ToString() }
           $exitCode = $LASTEXITCODE
           $output | Write-Host
@@ -49,3 +62,10 @@ jobs:
             exit 0
           }
           exit $exitCode
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: siputar-gpui-windows-x64
+          path: ${{ runner.temp }}/siputar-gpui-windows-x64/siputar-gpui-prototype.exe
+          if-no-files-found: error
