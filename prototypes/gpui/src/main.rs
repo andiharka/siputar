@@ -301,6 +301,15 @@ fn launch(path: Option<PathBuf>, smoke: bool, cx: &mut App) -> Result<()> {
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);
+    if smoke {
+        let text = cx.text_system();
+        let font = text.resolve_font(&gpui::font(".SystemUIFont"));
+        ensure!(
+            text.advance(font, px(16.), 'A')?.width > px(0.),
+            "Could not measure the system UI font"
+        );
+        println!("Measured a system UI glyph");
+    }
 
     let audio_name = path.as_ref().map_or_else(
         || "Tritone Chime.mp3 (bundled)".into(),

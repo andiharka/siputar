@@ -38,9 +38,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $imports | Write-Host
 
-          $startupImports = (($imports -join "`n") -split 'Image has the following delay load dependencies:', 2)[0]
-          if ($startupImports -match '(?im)^\s*(icuuc|d3dcompiler_47)\.dll\s*$') {
-            throw 'The portable executable still loads ICU or the shader compiler at startup.'
+          if (($imports -join "`n") -match '(?im)^\s*(icuuc|d3dcompiler_47)\.dll\s*$') {
+            throw 'The portable executable still imports ICU or the shader compiler.'
           }
 
           $portable = Join-Path $env:RUNNER_TEMP 'siputar-gpui-windows-x64'
@@ -53,15 +52,27 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $exe = '.\siputar-gpui-prototype.exe'
-          $output = & $exe --smoke-test 2>&1 | ForEach-Object { $_.ToString() }
-          $exitCode = $LASTEXITCODE
-          $output | Write-Host
+          foreach ($mode in 'Default', 'DirectWrite 4') {
+            $env:SIPUTAR_TEST_DIRECTWRITE4 = if ($mode -eq 'DirectWrite 4') { '1' } else { '0' }
+            Write-Host "Testing $mode"
+            $output = & $exe --smoke-test 2>&1 | ForEach-Object { $_.ToString() }
+            $exitCode = $LASTEXITCODE
+            $output | Write-Host
 
-          if ($exitCode -eq 1 -and $output -contains 'Playback failed: Opening default audio device: NoDevice') {
-            'Playback smoke test skipped because the runner has no default audio output device.' >> $env:GITHUB_STEP_SUMMARY
-            exit 0
+            if ($exitCode -ne 0) {
+              if ($exitCode -ne 1 -or $output -notcontains 'Playback failed: Opening default audio device: NoDevice') {
+                exit $exitCode
+              }
+              "- $mode playback skipped because the runner has no default audio output device." >> $env:GITHUB_STEP_SUMMARY
+            }
+            if ($output -notcontains 'Measured a system UI glyph') {
+              throw "$mode did not measure a system UI glyph."
+            }
+            if ($mode -eq 'DirectWrite 4' -and $output -notcontains 'Using DirectWrite 4 system fonts') {
+              throw 'The DirectWrite 4 fallback was not exercised.'
+            }
           }
-          exit $exitCode
+          exit 0
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@v7
