@@ -1,0 +1,81 @@
+name: SIPUTAR Native Windows candidate
+
+# Validation only. This workflow cannot push tags, publish releases or update
+# the production channel. Manual dispatch requires the workflow on default.
+on:
+  push:
+    branches: [codex/gpui-experiment, codex/gpui-production, 'codex/gpui-production-*']
+    paths:
+      - 'apps/gpui/**'
+      - 'prototypes/gpui/vendor/gpui-pre-windows/**'
+      - 'static/media/**'
+      - 'src-tauri/icons/tray-active.png'
+      - 'src-tauri/icons/icon.ico'
+      - '.github/workflows/gpui-desktop.yml'
+  pull_request:
+    paths:
+      - 'apps/gpui/**'
+      - 'prototypes/gpui/vendor/gpui-pre-windows/**'
+      - 'static/media/**'
+      - 'src-tauri/icons/**'
+      - '.github/workflows/gpui-desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_BACKTRACE: '1'
+      TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      MANIFEST: apps/gpui/Cargo.toml
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust tools
+        run: rustup toolchain install $env:TOOLCHAIN --profile minimal --component rustfmt --component clippy --no-self-update
+
+      - name: Check formatting
+        run: cargo "+$env:TOOLCHAIN" fmt --manifest-path $env:MANIFEST --check
+
+      - name: Lint Windows app and tests
+        run: cargo "+$env:TOOLCHAIN" clippy --manifest-path $env:MANIFEST --all-targets --locked -- -D warnings
+
+      - name: Test schedules, profiles, native worker and audio signal
+        run: cargo "+$env:TOOLCHAIN" test --manifest-path $env:MANIFEST --locked
+
+      - name: Compile Windows release with embedded shaders
+        run: cargo "+$env:TOOLCHAIN" build --release --locked --target x86_64-pc-windows-msvc --manifest-path $env:MANIFEST
+
+      - name: Verify dependencies and run both graphics paths
+        timeout-minutes: 5
+        run: ./apps/gpui/windows/verify.ps1 -Executable 'apps/gpui/target/x86_64-pc-windows-msvc/release/siputar-desktop.exe'
+
+      - name: Build per-user MSI and verify install, upgrade and removal
+        timeout-minutes: 8
+        env:
+          SIPUTAR_RUNNER: ${{ runner.environment }}
+        run: ./apps/gpui/windows/package.ps1 -Executable 'apps/gpui/target/x86_64-pc-windows-msvc/release/siputar-desktop.exe' -TestInstaller
+
+      - name: Upload verified candidate only
+        uses: actions/upload-artifact@v7
+        with:
+          name: siputar-native-windows-x64-${{ github.sha }}
+          path: apps/gpui/target/candidate/
+          if-no-files-found: error
+          retention-days: 21
+

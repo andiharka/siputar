@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- This is a separate product, not a Tauri replacement MSI. Preserve both
+       roaming profiles, audio files and Keychain entries on uninstall. -->
+  <Product Id="*" Name="SIPUTAR Native" Language="1033"
+           Manufacturer="SIPUTAR" Version="$(var.Version)"
+           UpgradeCode="6B534F0A-C228-4EF3-9D10-85200F9A78D1">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer SIPUTAR Native version is already installed." />
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="SIPUTAR.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="SIPUTAR.ico"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+          <Directory Id="INSTALLFOLDER" Name="SIPUTAR Native">
+            <Component Id="NativeApp" Guid="CDEBAE42-F7B1-4DEA-854A-30A86C8360FD" Win64="yes">
+              <File Id="NativeExe" Name="SIPUTAR.exe" Source="$(var.Executable)" />
+              <File Id="NativeLicense" Name="LICENSE.txt" Source="$(var.LicensePath)"/>
+              <File Id="GPUIAttribution" Name="LICENSE-GPUI.txt" Source="$(var.GpuiLicensePath)"/>
+              <File Id="ReadMe" Name="README.md" Source="$(var.ReadMePath)"/>
+              <RegistryValue Root="HKCU" Key="Software\SIPUTAR\Native" Name="Version"
+                             Value="[ProductVersion]" Type="string" KeyPath="yes"/>
+              <RemoveFolder Id="CleanNativeDir" Directory="INSTALLFOLDER" On="uninstall"/>
+            </Component>
+          </Directory>
+      </Directory>
+      <Directory Id="System64Folder"/>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Menu" Guid="8E65288E-F471-42DC-9DCE-74D3C820AE8B" Win64="yes">
+          <Shortcut Id="Start" Name="SIPUTAR Native" Icon="SIPUTAR.ico" Target="[#NativeExe]" WorkingDirectory="INSTALLFOLDER"/>
+          <RegistryValue Root="HKCU" Key="Software\SIPUTAR\Native" Name="Shortcut" Value="1" Type="integer" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Player" Title="SIPUTAR Native" Level="1">
+      <ComponentRef Id="NativeApp"/>
+      <ComponentRef Id="Menu"/>
+    </Feature>
+    <!-- Only remove the native startup entry on a deliberate uninstall. -->
+    <CustomAction Id="CleanStartup" Directory="System64Folder" Execute="deferred"
+                  ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v &quot;SIPUTAR Native&quot; /f" Return="ignore" Impersonate="yes"/>
+    <InstallExecuteSequence>
+      <Custom Action="CleanStartup" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
+

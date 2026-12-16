@@ -1,0 +1,44 @@
+[package]
+name = "siputar-desktop"
+version = "0.9.0-rc.1"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0"
+description = "SIPUTAR native scheduler and announcement player"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+async-channel = "2"
+unicode-segmentation = "1"
+gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rodio = { version = "=0.21.1", default-features = false, features = ["playback", "symphonia-mp3", "wav", "flac", "vorbis"] }
+tray-icon = { version = "=0.24.2", default-features = false }
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Security_Credentials", "Win32_Graphics_Gdi", "Win32_Media_Multimedia", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+rfd = { version = "0.17", default-features = false }
+keyring = { version = "3", features = ["windows-native"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking","json","native-tls"] }
+winreg = "0.55"
+
+[target.'cfg(not(windows))'.dev-dependencies]
+async-channel = "2"
+rodio = { version = "=0.21.1", default-features = false, features = ["symphonia-mp3", "wav", "flac", "vorbis"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+strip = "none"
+
+[patch.crates-io]
+gpui-pre-windows = { path = "../../prototypes/gpui/vendor/gpui-pre-windows" }
