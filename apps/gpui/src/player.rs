@@ -1,10 +1,14 @@
 //! Only the worker thread owns audio sinks, codecs, and the physical device.
 //! A separate clock keeps ticking while a native picker or modal dialog is open.
-#![cfg_attr(all(not(windows), test), allow(dead_code))]
-use anyhow::{Context, Result, bail, ensure};
+#![cfg_attr(all(not(any(windows, target_os = "macos")), test), allow(dead_code))]
+#[cfg(target_os = "macos")]
+use crate::mac_video::Video;
+#[cfg(not(target_os = "macos"))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use rodio::{Decoder, Sink, Source};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use rodio::{OutputStream, OutputStreamBuilder};
 use siputar_desktop::{Config, Event, Queue, Schedule, Scheduler, Track, chime};
 use std::{
@@ -31,11 +35,18 @@ pub enum Command {
     Next,
     Shutdown,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndReason {
+    Drained,
+    Stopped,
+    Failed,
+}
+
 pub enum Notice {
     Playing(Queue),
     Paused(bool),
     Position(u64, Option<u64>),
-    Ended,
+    Ended { epoch: u64, reason: EndReason },
     Error(String),
     Reminder(String, i64),
     Decoded(usize),
@@ -96,6 +107,9 @@ impl Player {
             saved,
         })
     }
+    pub fn is_current(&self, epoch: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == epoch
+    }
     pub fn sync(&self, config: &Config) {
         *self.saved.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
     }
@@ -117,15 +131,18 @@ impl Drop for Player {
 }
 
 enum Media {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Sound {
         sink: Sink,
         _device: OutputStream,
         duration: Option<u64>,
     },
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Film(Video),
-    Test(rodio::mixer::MixerSource),
+    Test {
+        source: rodio::mixer::MixerSource,
+        paused: bool,
+    },
 }
 fn append(sink: &Sink, t: &Track) -> Result<Option<u64>> {
     let duration = if let Some(bytes) = chime(&t.path) {
@@ -145,8 +162,9 @@ fn append(sink: &Sink, t: &Track) -> Result<Option<u64>> {
 }
 impl Media {
     fn open(track: &Track, offline: bool, epoch: u64, generation: &AtomicU64) -> Result<Self> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if track.is_video() {
+            ensure!(!offline, "Offline mixer does not play video");
             return Ok(Self::Film(Video::open(track, epoch, generation)?));
         }
         if offline {
@@ -155,14 +173,17 @@ impl Media {
             sink.set_volume(track.volume);
             append(&sink, track)?;
             sink.detach();
-            return Ok(Self::Test(source));
+            return Ok(Self::Test {
+                source,
+                paused: false,
+            });
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (epoch, generation);
-            bail!("Device output requires Windows");
+            bail!("Device output requires Windows or macOS");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let mut output = OutputStreamBuilder::open_default_stream()
                 .context("No default audio output. Reconnect a speaker and retry")?;
@@ -184,21 +205,31 @@ impl Media {
         }
     }
     fn poll(&mut self, tx: &async_channel::Sender<Notice>) -> Result<bool> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let Self::Test(source) = self;
-            Self::verify(source, tx)
+            let Self::Test { source, paused } = self;
+            if *paused {
+                Ok(false)
+            } else {
+                Self::verify(source, tx)
+            }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let (position, total, done) = match self {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 Self::Sound { sink, duration, .. } => {
                     (sink.get_pos().as_millis() as u64, *duration, sink.empty())
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 Self::Film(video) => video.poll()?,
-                Self::Test(source) => return Self::verify(source, tx),
+                Self::Test { source, paused } => {
+                    return if *paused {
+                        Ok(false)
+                    } else {
+                        Self::verify(source, tx)
+                    };
+                }
             };
             let _ = tx.try_send(Notice::Position(position, total));
             Ok(done)
@@ -218,11 +249,9 @@ impl Media {
         let _ = tx.try_send(Notice::Decoded(audible));
         Ok(true)
     }
-    fn pause(&self, paused: bool) -> Result<()> {
-        #[cfg(not(windows))]
-        let _ = paused;
+    fn pause(&mut self, paused: bool) -> Result<()> {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Sound { sink, .. } => {
                 if paused {
                     sink.pause()
@@ -230,6 +259,8 @@ impl Media {
                     sink.play()
                 }
             }
+            #[cfg(target_os = "macos")]
+            Self::Film(video) => video.pause(paused)?,
             #[cfg(windows)]
             Self::Film(_) => {
                 mci(if paused {
@@ -238,26 +269,28 @@ impl Media {
                     "resume siputar_video"
                 })?;
             }
-            Self::Test(_) => {}
+            Self::Test { paused: state, .. } => *state = paused,
         }
         Ok(())
     }
     fn seek(&self, delta: i32, paused: bool) -> Result<()> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = (delta, paused);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let bounded = |p: u64, total: Option<u64>| {
             p.saturating_add_signed(delta as i64 * 1000)
                 .min(total.unwrap_or(u64::MAX).saturating_sub(1))
         };
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Sound { sink, duration, .. } => sink
                 .try_seek(Duration::from_millis(bounded(
                     sink.get_pos().as_millis() as u64,
                     *duration,
                 )))
                 .map_err(|e| anyhow::anyhow!("Seek: {e}"))?,
+            #[cfg(target_os = "macos")]
+            Self::Film(video) => video.seek(delta, paused)?,
             #[cfg(windows)]
             Self::Film(video) => {
                 let pos = bounded(video.position()?, Some(video.length));
@@ -267,7 +300,7 @@ impl Media {
                     mci("pause siputar_video")?;
                 }
             }
-            Self::Test(_) => {}
+            Self::Test { .. } => {}
         }
         Ok(())
     }
@@ -392,6 +425,7 @@ fn worker(
         } else {
             Duration::from_millis(80)
         };
+        let mut reason = EndReason::Drained;
         match rx.recv_timeout(wait) {
             Ok((id, command)) => {
                 if id != generation.load(Ordering::SeqCst) {
@@ -424,7 +458,10 @@ fn worker(
                         media = None;
                         queue = None;
                         paused = false;
-                        tell(Notice::Ended);
+                        tell(Notice::Ended {
+                            epoch,
+                            reason: EndReason::Stopped,
+                        });
                         continue;
                     }
                     Command::Restart => {
@@ -435,7 +472,7 @@ fn worker(
                         }
                     }
                     Command::Pause => {
-                        if let Some(audio) = media.as_ref() {
+                        if let Some(audio) = media.as_mut() {
                             match audio.pause(!paused) {
                                 Ok(()) => {
                                     paused = !paused;
@@ -480,6 +517,7 @@ fn worker(
                 Ok(true) => true,
                 Err(e) => {
                     tell(Notice::Error(format!("{e:#}")));
+                    reason = EndReason::Failed;
                     false
                 }
             };
@@ -498,7 +536,7 @@ fn worker(
                 if !wait.is_zero() && wait >= Duration::from_secs(1) {
                     continue;
                 }
-                tell(Notice::Ended);
+                tell(Notice::Ended { epoch, reason });
                 continue;
             }
         }
@@ -518,7 +556,10 @@ fn worker(
                     if !q.advance(false) {
                         queue = pending.pop_front().and_then(Queue::new);
                         if queue.is_none() {
-                            tell(Notice::Ended);
+                            tell(Notice::Ended {
+                                epoch,
+                                reason: EndReason::Failed,
+                            });
                         }
                     }
                 }
@@ -583,7 +624,13 @@ mod tests {
             assert!(matches!(receive(&rx),Notice::Playing(q) if q.index==1&&q.iteration==repeat));
             assert!(matches!(receive(&rx),Notice::Decoded(n) if n>128));
         }
-        assert!(matches!(receive(&rx), Notice::Ended));
+        assert!(matches!(
+            receive(&rx),
+            Notice::Ended {
+                reason: EndReason::Drained,
+                ..
+            }
+        ));
         assert!(rx.is_empty());
     }
     #[test]
@@ -602,9 +649,64 @@ mod tests {
         assert!(matches!(receive(&rx),Notice::Playing(q) if q.schedule.id==s.id));
         p.sync(&cfg);
         assert!(matches!(receive(&rx),Notice::Decoded(n) if n>128));
-        assert!(matches!(receive(&rx), Notice::Ended));
+        assert!(matches!(
+            receive(&rx),
+            Notice::Ended {
+                reason: EndReason::Drained,
+                ..
+            }
+        ));
         std::thread::sleep(Duration::from_millis(350));
         assert!(rx.is_empty());
+    }
+    #[test]
+    fn old_completion_cannot_dismiss_a_new_session() {
+        let (tx, rx) = async_channel::unbounded();
+        let p = Player::new(Config::default(), tx, true).unwrap();
+        p.send(Command::Play(plan())).unwrap();
+        assert!(matches!(receive(&rx), Notice::Playing(_)));
+        p.send(Command::Pause).unwrap();
+        assert!(matches!(receive(&rx), Notice::Paused(true)));
+        std::thread::sleep(Duration::from_millis(230));
+        assert!(rx.is_empty());
+        p.send(Command::Stop).unwrap();
+        let Notice::Ended {
+            epoch,
+            reason: EndReason::Stopped,
+        } = receive(&rx)
+        else {
+            panic!("Stop must publish an empty queue");
+        };
+        assert!(p.is_current(epoch));
+        p.send(Command::Play(plan())).unwrap();
+        assert!(!p.is_current(epoch));
+        assert!(matches!(receive(&rx), Notice::Playing(_)));
+    }
+    #[test]
+    fn queued_schedule_does_not_publish_end_between_tracks() {
+        let (commands, rx) = mpsc::channel();
+        let (tx, notices) = async_channel::unbounded();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let runner = std::thread::spawn(move || worker(rx, tx, epoch, true));
+        let first = plan();
+        let second = plan();
+        commands.send((1, Command::Play(first.clone()))).unwrap();
+        assert!(matches!(receive(&notices),Notice::Playing(q) if q.schedule.id == first.id));
+        commands
+            .send((1, Command::Scheduled(second.clone())))
+            .unwrap();
+        assert!(matches!(receive(&notices), Notice::Decoded(_)));
+        assert!(matches!(receive(&notices),Notice::Playing(q) if q.schedule.id == second.id));
+        assert!(matches!(receive(&notices), Notice::Decoded(_)));
+        assert!(matches!(
+            receive(&notices),
+            Notice::Ended {
+                epoch: 1,
+                reason: EndReason::Drained
+            }
+        ));
+        commands.send((1, Command::Shutdown)).unwrap();
+        runner.join().unwrap();
     }
     #[test]
     fn queued_old_play_is_ignored_after_stop() {
@@ -615,7 +717,13 @@ mod tests {
         commands.send((2, Command::Stop)).unwrap();
         drop(commands);
         worker(rx, tx, epoch, true);
-        assert!(matches!(receive(&notices), Notice::Ended));
+        assert!(matches!(
+            receive(&notices),
+            Notice::Ended {
+                epoch: 2,
+                reason: EndReason::Stopped
+            }
+        ));
         assert!(notices.is_empty());
     }
 }

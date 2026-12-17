@@ -1,14 +1,16 @@
 use crate::{
     desktop::{Action, Desktop, Model, Panel},
     input, platform,
-    player::{Command, Notice, Player},
+    player::{Command, EndReason, Notice, Player},
     ui,
 };
-use anyhow::{Context as _, Result, ensure};
+#[cfg(windows)]
+use anyhow::Context as _;
+use anyhow::{Result, ensure};
 use chrono::Local;
 use gpui::{
-    App, Bounds, QuitMode, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, prelude::*, px, size,
+    App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    prelude::*, px, size,
 };
 use siputar_desktop::{Config, Profile};
 use std::{process, time::Duration};
@@ -23,9 +25,15 @@ enum Mode {
     Tray,
     Smoke,
     Device,
+    #[cfg(target_os = "macos")]
+    Dialog,
 }
 impl Mode {
     fn testing(self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self == Self::Dialog {
+            return true;
+        }
         matches!(self, Self::Smoke | Self::Device)
     }
 }
@@ -36,9 +44,12 @@ pub fn start() -> Result<()> {
         Some("--tray") => Mode::Tray,
         Some("--smoke-test") => Mode::Smoke,
         Some("--smoke-device") => Mode::Device,
+        #[cfg(target_os = "macos")]
+        Some("--smoke-dialog") => Mode::Dialog,
         _ => anyhow::bail!("SIPUTAR [--tray | --smoke-test | --smoke-device]"),
     };
     ensure!(args.next().is_none(), "Unexpected arguments");
+    #[cfg(windows)]
     // Keep redirected CI handles intact, and never close a user's shell.
     if !mode.testing() {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -79,22 +90,67 @@ pub fn start() -> Result<()> {
             profile.recover()?
         }
     };
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            if let Err(error) = launch(profile, config, mode, cx) {
-                eprintln!("Starting SIPUTAR: {error:#}");
-                if !mode.testing() {
-                    platform::error(&format!("{error:#}"));
-                }
-                process::exit(1);
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    #[cfg(target_os = "macos")]
+    app.on_reopen(move |cx| {
+        if !mode.testing() && cx.has_global::<Desktop>() {
+            if let Err(e) = open(false, true, true, cx) {
+                report_error(cx, format!("{e:#}"));
             }
-        });
+        }
+    });
+    app.run(move |cx| {
+        if let Err(error) = launch(profile, config, mode, cx) {
+            eprintln!("Starting SIPUTAR: {error:#}");
+            #[cfg(target_os = "macos")]
+            if !mode.testing() {
+                let message = format!("{error:#}");
+                cx.spawn(async move |_| {
+                    platform::error(&message);
+                    process::exit(1);
+                })
+                .detach();
+                return;
+            }
+            #[cfg(windows)]
+            if !mode.testing() {
+                platform::error(&format!("{error:#}"));
+            }
+            process::exit(1);
+        }
+    });
     drop(temporary);
     Ok(())
 }
+fn report_error(cx: &mut App, msg: String) {
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        platform::error(&msg);
+    }
+    #[cfg(target_os = "macos")]
+    cx.spawn(async move |_| {
+        rfd::AsyncMessageDialog::new()
+            .set_title("SIPUTAR")
+            .set_description(msg)
+            .set_level(rfd::MessageLevel::Error)
+            .show()
+            .await;
+    })
+    .detach();
+}
 fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<()> {
+    #[cfg(windows)]
     cx.set_app_identity("com.disperpusip.siputar.gpui", "SIPUTAR Native");
+    #[cfg(target_os = "macos")]
+    {
+        cx.set_app_identity("com.disperpusip.siputar.gpui.mac-test", "SIPUTAR Native");
+        cx.set_activation_policy(if mode.testing() {
+            gpui::ActivationPolicy::Accessory
+        } else {
+            gpui::ActivationPolicy::Regular
+        });
+    }
     input::bindings(cx);
     ui::bindings(cx);
     if mode.testing() {
@@ -108,7 +164,11 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
     }
     let (notice_tx, notice_rx) = async_channel::unbounded();
     let (speech_tx, speech_rx) = async_channel::unbounded();
-    let player = Player::new(config.clone(), notice_tx, mode == Mode::Smoke)?;
+    let player = Player::new(
+        config.clone(),
+        notice_tx,
+        mode.testing() && mode != Mode::Device,
+    )?;
     let tray = create_tray(config.settings.language != "en")?;
     let model = cx.new(|cx| Model::new(profile, config, player, speech_tx, cx));
     cx.set_global(Desktop {
@@ -117,6 +177,8 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
         mini: None,
         tray,
     });
+    #[cfg(target_os = "macos")]
+    apple_menu(cx, !mode.testing() && mode == Mode::Normal);
     let (menu_tx, menu_rx) = async_channel::unbounded();
     MenuEvent::set_event_handler(Some(move |event| {
         let _ = menu_tx.try_send(event);
@@ -141,7 +203,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
-                    platform::error(&format!("{e:#}"));
+                    report_error(cx, format!("{e:#}"));
                 }
             });
         }
@@ -149,14 +211,23 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
     .detach();
     if mode != Mode::Tray {
         let dashboard = open(false, !mode.testing(), !mode.testing(), cx)?;
-        if mode.testing() {
+        #[cfg(target_os = "macos")]
+        if mode == Mode::Dialog {
+            cancel_dialog_smoke(model.clone(), cx);
+        }
+        if mode.testing() && launch_playback_smoke(mode) {
             // Exercise the UI action path with the actual model. Resolve wall time
             // after GPUI startup so slow runner initialization cannot miss it.
             model.update(cx, |m, cx| -> Result<()> {
                 m.act(Action::New, cx);
                 m.act(Action::Chime(0), cx);
                 m.act(Action::Chime(1), cx);
-                m.act(Action::Track(1, crate::desktop::TrackOp::Remove), cx);
+                let lifecycle = cfg!(target_os = "macos") && mode == Mode::Smoke;
+                if lifecycle {
+                    m.act(Action::Track(0, crate::desktop::TrackOp::More), cx);
+                } else {
+                    m.act(Action::Track(1, crate::desktop::TrackOp::Remove), cx);
+                }
                 let when = (Local::now() + chrono::Duration::seconds(3))
                     .format("%H:%M:%S")
                     .to_string();
@@ -165,7 +236,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                 let persisted = m.profile.load()?;
                 ensure!(
                     persisted.schedules.len() == 1
-                        && persisted.schedules[0].media.len() == 1
+                        && persisted.schedules[0].media.len() == (if lifecycle { 2 } else { 1 })
                         && persisted.schedules[0].time == when,
                     "Schedule editor did not persist"
                 );
@@ -218,18 +289,48 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
     cx.spawn(async move |cx| {
         let mut played = false;
         let mut signal = false;
+        #[cfg(target_os = "macos")]
+        let mut lifecycle = MacSmoke::default();
         while let Ok(notice) = notice_rx.recv().await {
+            #[cfg(target_os = "macos")]
+            let mut next_check = MacCheck::None;
             cx.update(|cx| {
+                if let Notice::Ended { epoch, .. } = &notice
+                    && !model.read(cx).player.is_current(*epoch)
+                {
+                    // Completion from an older play/stop must not dismiss
+                    // or clear the state of a replacement session.
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                let idle = matches!(
+                    &notice,
+                    Notice::Ended {
+                        reason: EndReason::Drained | EndReason::Stopped,
+                        ..
+                    }
+                );
                 match &notice {
                     Notice::Playing(_) | Notice::Reminder(_, _) => {
-                        if mode.testing() && (!cx.windows().is_empty() || played) {
-                            eprintln!("Expected one start and a closed main window");
+                        let extended = cfg!(target_os = "macos") && mode == Mode::Smoke;
+                        if mode.testing()
+                            && (!played && !cx.windows().is_empty() || played && !extended)
+                        {
+                            eprintln!("Expected playback with a closed main window");
                             process::exit(1);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if extended {
+                            mac_assert(lifecycle.play(&notice));
                         }
                         match open(true, false, true, cx) {
                             Ok(_) if mode.testing() => {
                                 println!("Scheduled playback opened mini-player with main closed");
                                 played = true;
+                                #[cfg(target_os = "macos")]
+                                if extended && lifecycle.starts == 4 {
+                                    mac_assert(model.read(cx).player.send(Command::Pause));
+                                }
                             }
                             Err(e) => {
                                 eprintln!("Open mini-player: {e:#}");
@@ -243,6 +344,18 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                     Notice::Decoded(n) => {
                         println!("Verified decoded signal: {n} samples");
                         signal = true;
+                        #[cfg(target_os = "macos")]
+                        if mode == Mode::Smoke {
+                            lifecycle.signals += 1;
+                            mac_assert(lifecycle.visible(cx));
+                        }
+                    }
+                    Notice::Paused(true) =>
+                    {
+                        #[cfg(target_os = "macos")]
+                        if mode == Mode::Smoke {
+                            next_check = MacCheck::Pause;
+                        }
                     }
                     Notice::Error(e) => {
                         eprintln!("Playback failed: {e}");
@@ -252,13 +365,23 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                             let _ = open(true, false, true, cx);
                         }
                     }
-                    Notice::Ended if mode.testing() => {
+                    Notice::Ended { reason, .. } if mode.testing() => {
                         if !played || (!signal && mode == Mode::Smoke) {
                             eprintln!("Playback not verified");
                             process::exit(1);
                         }
-                        println!("Schedule smoke passed");
-                        cx.quit();
+                        #[cfg(target_os = "macos")]
+                        if mode == Mode::Smoke {
+                            next_check = mac_assert(lifecycle.ended(*reason, cx));
+                        }
+                        if !(cfg!(target_os = "macos") && mode == Mode::Smoke) {
+                            if *reason != EndReason::Drained {
+                                eprintln!("Expected natural playback completion");
+                                process::exit(1);
+                            }
+                            println!("Schedule smoke passed");
+                            cx.quit();
+                        }
                     }
                     _ => {}
                 }
@@ -266,24 +389,153 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                     m.on_notice(notice);
                     cx.notify();
                 });
+                #[cfg(target_os = "macos")]
+                if idle {
+                    // orderOut (not close) keeps this panel available to re-show.
+                    // No delayed task is allowed to hide a later playback session.
+                    if let Some(handle) = cx.global::<Desktop>().mini {
+                        match handle.update(cx, |_, w, _| crate::mac_window::hide(w)) {
+                            Ok(Err(e)) => eprintln!("Hide mini-player: {e:#}"),
+                            Err(_) => {
+                                // The user already closed it.
+                                cx.global_mut::<Desktop>().mini = None;
+                            }
+                            Ok(Ok(())) => {}
+                        }
+                    }
+                }
             });
+            #[cfg(target_os = "macos")]
+            if !matches!(next_check, MacCheck::None) {
+                // The mutation above is synchronous. Only tests wait for
+                // WindowServer to reflect it; no production hide is delayed.
+                cx.background_executor()
+                    .timer(Duration::from_millis(240))
+                    .await;
+                cx.update(|cx| mac_assert(lifecycle.check(next_check, &model, cx)));
+            }
         }
     })
     .detach();
     Ok(())
 }
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacSmoke {
+    starts: usize,
+    signals: usize,
+    foreground: i32,
+}
+
+#[cfg(target_os = "macos")]
+enum MacCheck {
+    None,
+    NaturalEnd,
+    Pause,
+    Stopped,
+}
+
+#[cfg(target_os = "macos")]
+impl MacSmoke {
+    fn play(&mut self, notice: &Notice) -> Result<()> {
+        let Notice::Playing(q) = notice else {
+            anyhow::bail!("Unexpected test reminder")
+        };
+        if self.starts == 0 {
+            self.foreground = crate::mac_window::foreground();
+        }
+        let expected = [(0, 1), (0, 2), (1, 1), (0, 1)];
+        ensure!(
+            expected.get(self.starts) == Some(&(q.index, q.iteration)),
+            "Unexpected mini-player test sequence"
+        );
+        self.starts += 1;
+        Ok(())
+    }
+    fn visible(&self, cx: &mut App) -> Result<()> {
+        cx.global::<Desktop>()
+            .mini
+            .ok_or_else(|| anyhow::anyhow!("Missing mini-player handle"))?
+            .update(cx, |_, w, _| {
+                crate::mac_window::check_visibility(w, self.foreground)
+            })?
+    }
+    fn ended(&self, reason: EndReason, cx: &mut App) -> Result<MacCheck> {
+        self.visible(cx)?;
+        match (reason, self.starts, self.signals) {
+            (EndReason::Drained, 3, 3) => Ok(MacCheck::NaturalEnd),
+            (EndReason::Stopped, 4, 3) => Ok(MacCheck::Stopped),
+            _ => anyhow::bail!("Premature idle event or unexpected playback result ({reason:?})"),
+        }
+    }
+    fn check(&self, check: MacCheck, model: &gpui::Entity<Model>, cx: &mut App) -> Result<()> {
+        use siputar_desktop::{Schedule, Track};
+        match check {
+            MacCheck::None => Ok(()),
+            MacCheck::Pause => {
+                ensure!(
+                    model.read(cx).paused && model.read(cx).now.is_some(),
+                    "The paused track should stay active"
+                );
+                self.visible(cx)?;
+                println!("Paused mini-player stayed visible");
+                model.read(cx).player.send(Command::Stop)
+            }
+            MacCheck::NaturalEnd | MacCheck::Stopped => {
+                ensure!(model.read(cx).now.is_none(), "The playlist should be clear");
+                cx.global::<Desktop>()
+                    .mini
+                    .ok_or_else(|| anyhow::anyhow!("Missing reusable mini-player"))?
+                    .update(cx, |_, w, _| {
+                        crate::mac_window::check_hidden(w, self.foreground)
+                    })??;
+                if matches!(check, MacCheck::NaturalEnd) {
+                    println!(
+                        "Mini-player hid after the last repeat and track, with focus unchanged"
+                    );
+                    model.read(cx).player.send(Command::Play(Schedule {
+                        media: vec![Track::new("/media/Tritone Chime.mp3")],
+                        ..Default::default()
+                    }))?;
+                } else {
+                    println!("Mini-player reappeared without activation, then hid on Stop");
+                    println!("Schedule smoke passed");
+                    cx.quit();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_assert<T>(result: Result<T>) -> T {
+    match result {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Mini-player lifecycle smoke: {e:#}");
+            process::exit(1)
+        }
+    }
+}
+
 fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandle<Panel>> {
     let d = cx.global::<Desktop>();
     let model = d.model.clone();
     let existing = if mini { d.mini } else { d.main };
     if let Some(h) = existing
-        && h.update(cx, |_, w, _| {
+        && let Ok(result) = h.update(cx, |_, w, _| -> Result<()> {
+            #[cfg(target_os = "macos")]
+            if mini && show {
+                return crate::mac_window::present(w, focus, false);
+            }
             if focus {
                 w.activate_window()
             }
+            Ok(())
         })
-        .is_ok()
     {
+        result?;
         return Ok(h);
     }
     let (label, dim, min, kind) = if mini {
@@ -291,6 +543,11 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
             "SIPUTAR · Player",
             size(px(420.), px(430.)),
             size(px(360.), px(380.)),
+            // GPUI's AppKit PopUp *constructs* the NSPanel with the
+            // non-activating bit; setting it after creation is insufficient.
+            #[cfg(target_os = "macos")]
+            WindowKind::PopUp,
+            #[cfg(windows)]
             WindowKind::Floating,
         )
     } else {
@@ -322,9 +579,10 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(min),
             kind,
-            focus,
-            show,
+            focus: focus && !(cfg!(target_os = "macos") && mini),
+            show: show && !(cfg!(target_os = "macos") && mini),
             is_resizable: true,
+            is_minimizable: !(cfg!(target_os = "macos") && mini),
             ..Default::default()
         },
         move |window, cx| {
@@ -337,14 +595,22 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
         },
     )?;
     if mini {
+        #[cfg(windows)]
         handle.update(cx, |_, window, _| topmost(window))??;
+        #[cfg(target_os = "macos")]
+        if show {
+            handle.update(cx, |_, window, _| {
+                crate::mac_window::present(window, focus, true)
+            })??;
+        }
         cx.global_mut::<Desktop>().mini = Some(handle);
     } else {
         cx.global_mut::<Desktop>().main = Some(handle);
     }
     Ok(handle)
 }
-fn topmost(window: &Window) -> Result<()> {
+#[cfg(windows)]
+fn topmost(window: &gpui::Window) -> Result<()> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{
         Foundation::HWND,
@@ -371,9 +637,11 @@ fn topmost(window: &Window) -> Result<()> {
     .context("Keep mini-player on top")
 }
 fn create_tray(id: bool) -> Result<TrayIcon> {
-    let image =
-        image::load_from_memory(include_bytes!("../../../src-tauri/icons/tray-active.png"))?
-            .into_rgba8();
+    #[cfg(target_os = "macos")]
+    let embedded = include_bytes!("../../../src-tauri/icons/tray-activeTemplate.png");
+    #[cfg(windows)]
+    let embedded = include_bytes!("../../../src-tauri/icons/tray-active.png");
+    let image = image::load_from_memory(embedded)?.into_rgba8();
     let (w, h) = image.dimensions();
     let menu = Menu::new();
     for (key, bahasa, english) in [
@@ -397,6 +665,123 @@ fn create_tray(id: bool) -> Result<TrayIcon> {
     Ok(TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("SIPUTAR")
+        .with_icon_as_template(cfg!(target_os = "macos"))
         .with_icon(Icon::from_rgba(image.into_raw(), w, h)?)
         .build()?)
+}
+
+#[cfg(target_os = "macos")]
+gpui::actions!(
+    siputar_mac,
+    [OpenSchedules, OpenPlayer, CloseWindow, QuitNative]
+);
+
+#[cfg(target_os = "macos")]
+fn apple_menu(cx: &mut App, foreground: bool) {
+    use gpui::{KeyBinding, Menu, MenuItem};
+    cx.on_action(|_: &QuitNative, cx| {
+        let _ = cx
+            .global::<Desktop>()
+            .model
+            .read(cx)
+            .player
+            .send(Command::Shutdown);
+        cx.quit();
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(handle) = cx.active_window() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    cx.on_action(|_: &OpenSchedules, cx| {
+        if let Err(e) = open(false, true, true, cx) {
+            report_error(cx, format!("{e:#}"));
+        }
+    });
+    cx.on_action(|_: &OpenPlayer, cx| {
+        if let Err(e) = open(true, true, true, cx) {
+            report_error(cx, format!("{e:#}"));
+        }
+    });
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitNative, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-1", OpenSchedules, None),
+        KeyBinding::new("cmd-2", OpenPlayer, None),
+    ]);
+    let id = cx.global::<Desktop>().model.read(cx).id();
+    cx.set_menus([Menu::new("SIPUTAR").items([
+        MenuItem::action(
+            if id { "Buka SIPUTAR" } else { "Open SIPUTAR" },
+            OpenSchedules,
+        ),
+        MenuItem::action(if id { "Pemutar mini" } else { "Mini-player" }, OpenPlayer),
+        MenuItem::separator(),
+        MenuItem::action(
+            if id { "Tutup jendela" } else { "Close window" },
+            CloseWindow,
+        ),
+        MenuItem::action(
+            if id {
+                "Keluar dari SIPUTAR"
+            } else {
+                "Quit SIPUTAR"
+            },
+            QuitNative,
+        ),
+    ])]);
+    if foreground {
+        cx.activate(true);
+    }
+}
+
+fn launch_playback_smoke(mode: Mode) -> bool {
+    #[cfg(target_os = "macos")]
+    if mode == Mode::Dialog {
+        return false;
+    }
+    let _ = mode;
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn cancel_dialog_smoke(model: gpui::Entity<Model>, cx: &mut App) {
+    unsafe extern "C" {
+        fn siputar_smoke_cancel_panel() -> bool;
+    }
+    model.update(cx, |m, cx| m.act(Action::AddFiles, cx));
+    cx.spawn(async move |ax| {
+        // Wait for the real file picker. Notify in an independent GPUI
+        // callback while that native dialog is open.
+        let mut closed=false;
+        for _ in 0..16 {
+            ax.background_executor().timer(Duration::from_millis(300)).await;
+            ax.update(|cx| {
+                model.update(cx,|m,cx| {
+                    if m.dialog_pending(){
+                        cx.notify();
+                        // SAFETY: main UI thread. Closes this process's own test dialog.
+                        closed=unsafe { siputar_smoke_cancel_panel() };
+                    }
+                });
+            });
+            if closed { break; }
+        }
+        if closed {
+            for _ in 0..10 {
+                ax.background_executor().timer(Duration::from_millis(200)).await;
+                let done=ax.update(|cx| {
+                    let m=model.read(cx);
+                    !m.dialog_pending() && m.draft.media.is_empty()
+                });
+                if done {
+                    println!("File picker stayed responsive during a separate UI update and cancelled cleanly");
+                    ax.update(|cx|cx.quit());
+                    return;
+                }
+            }
+        }
+        eprintln!("Could not verify a responsive native file picker");
+        process::exit(1);
+    }).detach();
 }

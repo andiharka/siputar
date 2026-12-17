@@ -15,7 +15,7 @@ serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 async-channel = "2"
 unicode-segmentation = "1"
 gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
@@ -23,15 +23,24 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 image = { version = "0.25", default-features = false, features = ["png"] }
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "symphonia-mp3", "wav", "flac", "vorbis"] }
 tray-icon = { version = "=0.24.2", default-features = false }
+rfd = { version = "0.17", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["blocking","json","native-tls"] }
+
 raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Security_Credentials", "Win32_Graphics_Gdi", "Win32_Media_Multimedia", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
-rfd = { version = "0.17", default-features = false }
 keyring = { version = "3", features = ["windows-native"] }
-reqwest = { version = "0.13", default-features = false, features = ["blocking","json","native-tls"] }
 winreg = "0.55"
 
-[target.'cfg(not(windows))'.dev-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dev-dependencies]
 async-channel = "2"
 rodio = { version = "=0.21.1", default-features = false, features = ["symphonia-mp3", "wav", "flac", "vorbis"] }
 

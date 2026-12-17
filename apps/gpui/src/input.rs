@@ -720,6 +720,18 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("right", Right, Some("TextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", Cut, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", Copy, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", Paste, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-left", Home, Some("TextInput")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-right", End, Some("TextInput")),
         KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
         KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
         KeyBinding::new("ctrl-c", Copy, Some("TextInput")),

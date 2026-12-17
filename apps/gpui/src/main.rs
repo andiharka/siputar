@@ -1,31 +1,40 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod desktop;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod input;
+#[cfg(target_os = "macos")]
+mod mac_video;
+#[cfg(target_os = "macos")]
+mod mac_window;
 #[cfg(windows)]
 mod platform;
-#[cfg(any(windows, test))]
+#[cfg(target_os = "macos")]
+#[path = "mac_platform.rs"]
+mod platform;
+#[cfg(any(windows, target_os = "macos", test))]
 mod player;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod speech;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod ui;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod windows_app;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() {
     if let Err(err) = windows_app::start() {
         eprintln!("SIPUTAR: {err:#}");
-        if !std::env::args_os().any(|a| a == "--smoke-test" || a == "--smoke-device") {
+        if !std::env::args_os()
+            .any(|a| a == "--smoke-test" || a == "--smoke-device" || a == "--smoke-dialog")
+        {
             platform::error(&format!("{err:#}"));
         }
         std::process::exit(1);
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
     eprintln!(
-        "The native desktop currently requires Windows x64. The scheduler and storage tests are portable."
+        "The native desktop currently requires Windows x64 or macOS. The scheduler and storage tests are portable."
     );
     std::process::exit(2);
 }

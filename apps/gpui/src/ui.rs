@@ -21,6 +21,12 @@ pub fn bindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewSchedule, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", SaveSchedule, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-.", StopPlayback, None),
         KeyBinding::new("ctrl-n", NewSchedule, None),
         KeyBinding::new("ctrl-s", SaveSchedule, None),
         KeyBinding::new("escape", ReturnToList, None),
@@ -37,6 +43,7 @@ struct Ink {
     hover: u32,
     accent: u32,
     alarm: u32,
+    focus: u32,
 }
 impl Ink {
     fn new(dark: bool) -> Self {
@@ -51,6 +58,7 @@ impl Ink {
                 hover: 0x3e5368,
                 accent: 0x76dfc8,
                 alarm: 0xffb4ad,
+                focus: 0xb6d7ff,
             }
         } else {
             Self {
@@ -63,6 +71,7 @@ impl Ink {
                 hover: 0xd6e4ec,
                 accent: 0x006653,
                 alarm: 0xa02b2e,
+                focus: 0x264b81,
             }
         }
     }
@@ -117,7 +126,32 @@ impl Ui<'_, '_> {
             .font_weight(FontWeight::SEMIBOLD)
             .child(s.into())
     }
+    fn badge(&self, label: impl Into<String>, highlighted: bool) -> Div {
+        div()
+            .flex_none()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .bg(rgb(self.ink.surface))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if highlighted {
+                self.ink.accent
+            } else {
+                self.ink.muted
+            }))
+            .child(label.into())
+    }
     fn button(&self, label: impl Into<String>, action: A, primary: bool) -> Stateful<Div> {
+        self.control(label, action, primary, true)
+    }
+    fn control(
+        &self,
+        label: impl Into<String>,
+        action: A,
+        primary: bool,
+        available: bool,
+    ) -> Stateful<Div> {
         let label = label.into();
         let background = if primary { 0x087565 } else { self.ink.surface };
         let hover = if primary { 0x005b50 } else { self.ink.hover };
@@ -125,7 +159,9 @@ impl Ui<'_, '_> {
             action,
             A::Remove(_) | A::Track(_, TrackOp::Remove) | A::ForgetCredential | A::Stop
         );
-        let ink = if primary {
+        let ink = if !available {
+            self.ink.muted
+        } else if primary {
             0xffffff
         } else if danger {
             self.ink.alarm
@@ -139,30 +175,45 @@ impl Ui<'_, '_> {
             }
             _ => label.clone(),
         };
-        div()
+        let focus = if primary { 0xffffff } else { self.ink.focus };
+        let mut control = div()
             .id(format!("{action:?}"))
-            .role(gpui::Role::Button)
-            .aria_label(aria)
-            .tab_index(0)
-            .cursor_pointer()
             .flex_none()
             .whitespace_nowrap()
             .rounded_md()
             .px_2()
             .py_1()
             .border_2()
-            .border_color(rgb(background))
+            .border_color(rgb(if available {
+                background
+            } else {
+                self.ink.border
+            }))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(ink))
-            .bg(rgb(background))
-            .hover(move |s| s.bg(rgb(hover)))
-            .focus_visible(|s| s.border_color(rgb(0xf59e0b)))
-            .child(label)
-            .on_click(
-                self.cx
-                    .listener(move |p, _, _, cx| p.model.update(cx, |m, cx| m.act(action, cx))),
-            )
+            .bg(rgb(if available { background } else { self.ink.card }))
+            .child(label);
+        if available {
+            control = control
+                .role(gpui::Role::Button)
+                .aria_label(aria)
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover)))
+                .focus_visible(move |s| s.border_color(rgb(focus)))
+                .on_click(
+                    self.cx
+                        .listener(move |p, _, _, cx| p.model.update(cx, |m, cx| m.act(action, cx))),
+                );
+        } else {
+            control = control.role(gpui::Role::Label).aria_label(format!(
+                "{} · {}",
+                aria,
+                self.t("Tidak tersedia", "Unavailable")
+            ));
+        }
+        control
     }
     fn header(&self) -> Div {
         let m = self.m;
@@ -199,25 +250,16 @@ impl Ui<'_, '_> {
                     )),
             );
         let status = if m.config.paused {
-            self.t("Dijeda", "Paused")
+            self.t("Jadwal dijeda", "Scheduling paused")
         } else {
-            self.t("Aktif", "Active")
+            self.t("Jadwal berjalan", "Scheduling on")
         };
         r = r.child(
             line()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(if m.config.paused {
-                            self.ink.alarm
-                        } else {
-                            self.ink.accent
-                        }))
-                        .child(status),
-                )
+                .child(self.badge(status, !m.config.paused))
                 .child(self.button(
                     if m.config.paused {
-                        self.t("Lanjutkan", "Resume schedules")
+                        self.t("Lanjutkan jadwal", "Resume schedules")
                     } else {
                         self.t("Jeda jadwal", "Pause schedules")
                     },
@@ -263,165 +305,245 @@ impl Ui<'_, '_> {
             .iter()
             .filter_map(|s| next_occurrence(&now, s).map(|date| (date, s)))
             .min_by_key(|(d, _)| *d);
-        let next = if cfg.paused {
-            self.t("Jadwal sedang dijeda", "Scheduling paused")
-                .to_string()
-        } else if let Some((date, s)) = first {
-            format!(
-                "{}   {}   ·   {}",
-                date.format("%d/%m"),
-                date.format("%H:%M:%S"),
-                s.title()
-            )
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
         } else {
-            self.t("Belum ada jadwal aktif", "No active schedules")
-                .into()
+            "Ctrl+"
         };
-        let active = cfg.schedules.iter().filter(|s| s.enabled).count();
-        let mut root = stack()
-            .p_5()
-            .child(
-                line()
-                    .justify_between()
-                    .child(self.title(self.t("Jadwal pemutaran", "Playback schedules")))
-                    .child(self.button(self.t("+ Buat jadwal", "+ New schedule"), A::New, true)),
-            )
-            .child(
-                line()
-                    .p_4()
-                    .bg(rgb(0x15344a))
-                    .rounded_lg()
-                    .text_color(rgb(0xf1f7fa))
-                    .child(
-                        flex()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x89e1ce))
-                                    .child(self.t("BERIKUTNYA", "UP NEXT")),
-                            )
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(next),
-                            ),
+        let mut root = stack().p_5().child(
+            line()
+                .justify_between()
+                .child(
+                    stack()
+                        .gap_1()
+                        .child(self.title(self.t("Jadwal pemutaran", "Playback schedules")))
+                        .child(self.note(self.t(
+                            "Pengumuman berulang menurut waktu setempat.",
+                            "Recurring announcements in local time.",
+                        ))),
+                )
+                .when(!cfg.schedules.is_empty(), |r| {
+                    r.child(
+                        self.button(self.t("Buat jadwal", "New schedule"), A::New, true)
+                            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                "Meta+N"
+                            } else {
+                                "Control+N"
+                            }),
                     )
-                    .child(div().text_sm().child(format!(
-                        "{active}/{} {}",
-                        cfg.schedules.len(),
-                        self.t("aktif", "enabled")
-                    ))),
-            );
+                }),
+        );
         if cfg.schedules.is_empty() {
-            root=root.child(self.card().child(self.title(self.t("Mulai dengan satu pengumuman","Start with one announcement")))
-                .child(self.note(self.t("Pilih waktu, hari, dan bunyi bawaan atau media lokal. Untuk jadwal lama, impor salinan profil SIPUTAR.",
-                "Choose the time and days, then a built-in chime or local file. Already using SIPUTAR? Import a copy of your profile.")))
-                .child(line().child(self.button(self.t("Impor jadwal lama","Import existing schedules"),A::Import,false))));
+            root = root.child(self.card()
+                .child(self.title(self.t("Belum ada jadwal", "No schedules yet")))
+                .child(self.note(self.t(
+                    "Pilih waktu, hari, dan media untuk pengumuman pertama, atau impor jadwal SIPUTAR lama.",
+                    "Choose the time, days, and media for your first announcement, or import an existing SIPUTAR schedule.")))
+                .child(line()
+                    .child(self.button(self.t("Buat jadwal", "New schedule"), A::New, true))
+                    .child(self.button(self.t("Impor jadwal lama", "Import existing schedules"), A::Import, false))));
+        } else {
+            let active = cfg.schedules.iter().filter(|s| s.enabled).count();
+            let next = if cfg.paused {
+                self.t("Jadwal sedang dijeda", "Scheduling is paused")
+                    .to_owned()
+            } else if let Some((_, s)) = first {
+                s.title().to_owned()
+            } else {
+                self.t("Tidak ada jadwal aktif", "No enabled schedules")
+                    .to_owned()
+            };
+            let when = if cfg.paused {
+                Some(
+                    self.t(
+                        "Lanjutkan jadwal untuk menjalankan pengumuman otomatis.",
+                        "Resume scheduling to run automatic announcements.",
+                    )
+                    .to_owned(),
+                )
+            } else {
+                first.map(|(date, _)| {
+                    format!(
+                        "{} · {} {}",
+                        date.format("%d/%m"),
+                        date.format("%H:%M:%S"),
+                        self.t("waktu setempat", "local time")
+                    )
+                })
+            };
+            root = root.child(
+                self.card()
+                    .gap_2()
+                    .child(
+                        line()
+                            .justify_between()
+                            .child(self.note(self.t("Pemutaran berikutnya", "Up next")))
+                            .child(self.badge(
+                                format!(
+                                    "{active}/{} {}",
+                                    cfg.schedules.len(),
+                                    self.t("aktif", "enabled")
+                                ),
+                                false,
+                            )),
+                    )
+                    .child(self.title(next).line_clamp(2))
+                    .when_some(when, |r, text| r.child(self.note(text))),
+            );
         }
         for (i, s) in cfg.schedules.iter().enumerate() {
-            let days = if s.active_days.len() == 7 {
-                self.t("Setiap hari", "Every day").to_string()
+            let days = if s.active_days.is_empty() {
+                self.t("Belum memilih hari", "No days selected").to_owned()
+            } else if s.active_days.len() == 7 {
+                self.t("Setiap hari", "Every day").to_owned()
             } else {
                 s.active_days
                     .iter()
                     .filter_map(|n| self.days().get(n.saturating_sub(1) as usize).copied())
                     .collect::<Vec<_>>()
-                    .join(" ")
+                    .join(", ")
             };
-            let repeats = if s.loop_count == 0 {
-                "∞".to_owned()
+            let playlist = if s.media.is_empty() {
+                self.t("Tidak ada media", "No media").to_owned()
             } else {
-                s.loop_count.to_string()
+                let names = s
+                    .media
+                    .iter()
+                    .take(2)
+                    .map(|v| v.title())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if s.media.len() > 2 {
+                    format!("{names}  +{}", s.media.len() - 2)
+                } else {
+                    names
+                }
             };
-            let detail = format!(
-                "{}   ·   {} {}   ·   ×{}",
-                days,
-                s.media.len(),
-                self.t("berkas", "files"),
-                repeats
-            );
-            let active = self.m.now.as_ref().is_some_and(|q| q.schedule.id == s.id);
-            let mut card = self
-                .card()
-                .when(active, |d| d.border_color(rgb(self.ink.accent)))
-                .child(
-                    line()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(s.time.clone()),
-                        )
-                        .child(
-                            flex()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(s.title().to_owned()),
-                                )
-                                .child(self.note(detail)),
-                        )
-                        .child(self.button(
-                            if s.enabled {
-                                self.t("Aktif", "Enabled")
-                            } else {
-                                self.t("Nonaktif", "Disabled")
-                            },
-                            A::Enabled(i),
-                            s.enabled,
-                        )),
-                );
-            card = card.child(
-                line()
+            let playing = self.m.now.as_ref().is_some_and(|q| q.schedule.id == s.id);
+            let status = if s.enabled {
+                self.t("Aktif", "Enabled")
+            } else {
+                self.t("Nonaktif", "Disabled")
+            };
+            root = root.child(
+                self.card()
+                    .when(playing, |r| r.border_color(rgb(self.ink.accent)))
                     .child(
-                        flex()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(self.ink.muted))
+                        line()
+                            .items_start()
                             .child(
-                                s.media
-                                    .iter()
-                                    .take(5)
-                                    .map(|v| v.title())
-                                    .collect::<Vec<_>>()
-                                    .join("  ›  "),
-                            ),
+                                flex()
+                                    .child(self.title(s.title().to_owned()).line_clamp(2))
+                                    .child(self.note(days)),
+                            )
+                            .child(self.badge(s.time.clone(), false))
+                            .child(self.badge(status, s.enabled))
+                            .when(playing, |r| {
+                                r.child(self.badge(
+                                    if self.m.paused {
+                                        self.t("Pemutaran dijeda", "Playback paused")
+                                    } else {
+                                        self.t("Sedang diputar", "Now playing")
+                                    },
+                                    !self.m.paused,
+                                ))
+                            }),
                     )
-                    .when(!s.media.is_empty(), |r| {
-                        r.child(self.button(self.t("Putar", "Play"), A::Play(i), false))
-                    })
-                    .child(self.button(self.t("Ubah", "Edit"), A::Edit(i), false))
-                    .child(self.button(self.t("Salin", "Duplicate"), A::Duplicate(i), false))
-                    .child(self.button(self.t("Hapus", "Delete"), A::Remove(i), false)),
+                    .child(self.note(playlist).line_clamp(2))
+                    .child(
+                        line()
+                            .child(self.button(self.t("Ubah", "Edit"), A::Edit(i), false))
+                            .child(self.control(
+                                self.t("Putar sekarang", "Play now"),
+                                A::Play(i),
+                                false,
+                                !s.media.is_empty(),
+                            ))
+                            .child(self.control(
+                                if s.enabled {
+                                    self.t("Nonaktifkan", "Disable")
+                                } else {
+                                    self.t("Aktifkan", "Enable")
+                                },
+                                A::Enabled(i),
+                                false,
+                                s.enabled || (!s.media.is_empty() && !s.active_days.is_empty()),
+                            ))
+                            .child(self.button(
+                                self.t("Salin", "Duplicate"),
+                                A::Duplicate(i),
+                                false,
+                            ))
+                            .child(self.button(self.t("Hapus", "Delete"), A::Remove(i), false)),
+                    ),
             );
-            root = root.child(card);
         }
-        root.child(self.note(self.t("Ctrl+N: buat jadwal    ·    Ctrl+S: simpan    ·    Ctrl+.: hentikan    ·    Tutup jendela untuk tetap berjalan di tray.",
-            "Ctrl+N: new    ·    Ctrl+S: save    ·    Ctrl+.: stop    ·    Closing this window leaves SIPUTAR in the tray.")))
+        root.child(self.note(format!(
+            "{modifier}N: {}   ·   {modifier}.: {}   ·   {}",
+            self.t("buat jadwal", "new schedule"),
+            self.t("hentikan pemutaran", "stop playback"),
+            if cfg!(target_os = "macos") {
+                self.t(
+                    "Tutup jendela untuk tetap berjalan di bar menu.",
+                    "Closing this window leaves SIPUTAR running in the menu bar.",
+                )
+            } else {
+                self.t(
+                    "Tutup jendela untuk tetap berjalan di tray sistem.",
+                    "Closing this window leaves SIPUTAR running in the system tray.",
+                )
+            }
+        )))
     }
     fn editor(&self) -> Div {
         let d = &self.m.draft;
         let mut days = line();
+        let day_names = if self.m.id() {
+            [
+                "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu",
+            ]
+        } else {
+            [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ]
+        };
         for (i, name) in self.days().iter().enumerate() {
             let n = i as u8 + 1;
+            let selected = d.active_days.contains(&n);
             days = days.child(
-                self.button(*name, A::Day(n), d.active_days.contains(&n))
-                    .aria_selected(d.active_days.contains(&n)),
+                self.button(*name, A::Day(n), selected)
+                    .aria_label(day_names[i])
+                    .aria_toggled(if selected {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    }),
             );
         }
         days = days
             .child(self.button(self.t("Sen–Jum", "Weekdays"), A::Week, false))
             .child(self.button(self.t("Semua", "All days"), A::Daily, false));
-        let mut reminders = line().child(self.note(self.t("Ingatkan sebelum", "Remind before")));
+        let mut reminders = line();
         for n in [1, 5, 10, 15, 30] {
-            reminders = reminders.child(self.button(
-                format!("{n} min"),
-                A::Reminder(n),
-                d.notifications.iter().any(|x| x.offset_minutes == n),
-            ));
+            let selected = d.notifications.iter().any(|x| x.offset_minutes == n);
+            reminders = reminders.child(
+                self.button(
+                    format!("{n} {}", self.t("mnt", "min")),
+                    A::Reminder(n),
+                    selected,
+                )
+                .aria_toggled(if selected {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                }),
+            );
         }
         if !d.notifications.is_empty() {
             reminders = reminders.child(self.button(
@@ -435,37 +557,109 @@ impl Ui<'_, '_> {
             .child(
                 line()
                     .justify_between()
-                    .child(self.title(self.t("Rincian jadwal", "Schedule details")))
-                    .child(self.button(
-                        if d.enabled {
-                            self.t("Aktif", "Enabled")
-                        } else {
-                            self.t("Nonaktif", "Disabled")
-                        },
-                        A::EnabledDraft,
-                        d.enabled,
-                    )),
+                    .child(
+                        stack()
+                            .gap_1()
+                            .child(self.title(
+                                if self.m.config.schedules.iter().any(|s| s.id == d.id) {
+                                    self.t("Ubah jadwal", "Edit schedule")
+                                } else {
+                                    self.t("Buat jadwal", "New schedule")
+                                },
+                            ))
+                            .child(self.note(self.t(
+                                "Atur waktu pemutaran dan pilih media yang akan diputar.",
+                                "Set when the announcement runs and which media it plays.",
+                            ))),
+                    )
+                    .child(
+                        line()
+                            .child(self.badge(
+                                if d.enabled {
+                                    self.t("Aktif", "Enabled")
+                                } else {
+                                    self.t("Nonaktif", "Disabled")
+                                },
+                                d.enabled,
+                            ))
+                            .child(self.button(
+                                if d.enabled {
+                                    self.t("Nonaktifkan", "Disable")
+                                } else {
+                                    self.t("Aktifkan", "Enable")
+                                },
+                                A::EnabledDraft,
+                                false,
+                            )),
+                    ),
             )
             .child(
                 self.card()
                     .child(
+                        self.title(self.t("1. Waktu dan pengulangan", "1. Timing and recurrence")),
+                    )
+                    .child(
                         line()
+                            .items_start()
                             .child(
                                 flex()
-                                    .child(self.note(self.t("Nama", "Name")))
+                                    .child(self.note(
+                                        self.t(
+                                            "Nama jadwal (opsional)",
+                                            "Schedule name (optional)",
+                                        ),
+                                    ))
                                     .child(self.m.name.clone()),
                             )
                             .child(
-                                div()
-                                    .w(px(144.))
-                                    .child(self.note(self.t("Waktu lokal", "Local time")))
-                                    .child(self.m.time.clone()),
-                            )
-                            .child(self.button("− 1 min", A::When(-60), false))
-                            .child(self.button("+ 1 min", A::When(60), false)),
+                                stack()
+                                    .gap_1()
+                                    .child(self.note(
+                                        self.t("Waktu setempat (24 jam)", "Local time (24-hour)"),
+                                    ))
+                                    .child(
+                                        line()
+                                            .child(div().w(px(110.)).child(self.m.time.clone()))
+                                            .child(
+                                                self.button("−1", A::When(-60), false).aria_label(
+                                                    self.t(
+                                                        "Kurangi satu menit",
+                                                        "Subtract one minute",
+                                                    ),
+                                                ),
+                                            )
+                                            .child(
+                                                self.button("+1", A::When(60), false).aria_label(
+                                                    self.t("Tambah satu menit", "Add one minute"),
+                                                ),
+                                            ),
+                                    ),
+                            ),
                     )
-                    .child(days)
-                    .child(reminders),
+                    .child(
+                        stack()
+                            .gap_1()
+                            .child(self.note(self.t("Hari pemutaran", "Days to play")))
+                            .child(days),
+                    )
+                    .child(
+                        stack()
+                            .gap_1()
+                            .child(self.note(self.t(
+                                "Ingatkan sebelum pemutaran (opsional)",
+                                "Remind before playback (optional)",
+                            )))
+                            .child(reminders),
+                    )
+                    .when(d.enabled && d.active_days.is_empty(), |r| {
+                        r.child(
+                            self.note(self.t(
+                                "Pilih minimal satu hari untuk jadwal aktif.",
+                                "Choose at least one day for an enabled schedule.",
+                            ))
+                            .text_color(rgb(self.ink.alarm)),
+                        )
+                    }),
             );
         let count = if d.loop_count == 0 {
             "∞".into()
@@ -475,13 +669,23 @@ impl Ui<'_, '_> {
         root = root.child(
             line()
                 .justify_between()
-                .child(self.title(self.t("Daftar putar", "Playlist")))
+                .child(self.title(self.t("2. Daftar putar", "2. Playlist")))
                 .child(
                     line()
                         .child(self.note(self.t("Putar daftar", "Playlist passes")))
-                        .child(self.button("−1", A::Repeat(-1), false))
-                        .child(count)
-                        .child(self.button("+1", A::Repeat(1), false))
+                        .child(
+                            self.control("−1", A::Repeat(-1), false, d.loop_count > 1)
+                                .aria_label(
+                                    self.t("Kurangi pengulangan daftar", "Fewer playlist passes"),
+                                ),
+                        )
+                        .child(self.badge(count, false))
+                        .child(
+                            self.control("+1", A::Repeat(1), false, d.loop_count > 0)
+                                .aria_label(
+                                    self.t("Tambah pengulangan daftar", "More playlist passes"),
+                                ),
+                        )
                         .child(self.button(
                             self.t("Terus-menerus", "Repeat forever"),
                             A::Forever,
@@ -489,28 +693,29 @@ impl Ui<'_, '_> {
                         )),
                 ),
         );
-        let mut chimes = line().child(self.button(
-            self.t("+ Pilih berkas", "+ Choose files"),
-            A::AddFiles,
-            true,
-        ));
+        let mut chimes = line();
         for (i, (name, _)) in CHIMES.iter().enumerate() {
             chimes = chimes.child(self.button(name.trim_end_matches(".mp3"), A::Chime(i), false));
         }
-        root = root.child(
-            self.card()
-                .child(self.note(self.t(
-                    "Tambahkan media atau bunyi bawaan",
-                    "Add local media or a built-in chime",
-                )))
-                .child(chimes),
-        );
-        if d.media.is_empty() {
-            root = root.child(self.note(self.t(
-                "Tambahkan satu berkas untuk mengaktifkan jadwal.",
-                "Add a track to enable this schedule.",
-            )));
-        }
+        root = root.child(self.card()
+            .child(if d.media.is_empty() {
+                self.title(self.t("Daftar putar masih kosong", "Your playlist is empty"))
+            } else {
+                self.title(self.t("Tambahkan media", "Add media"))
+            })
+            .child(self.note(if d.media.is_empty() {
+                self.t(
+                    "Pilih berkas audio atau video, atau tambahkan bunyi bawaan. Jadwal aktif memerlukan setidaknya satu media.",
+                    "Choose audio or video files, or add a built-in chime. An enabled schedule needs at least one track."
+                )
+            } else {
+                self.t("Media akan diputar sesuai urutan di bawah.", "Media plays in the order shown below.")
+            }))
+            .child(line().child(self.button(
+                self.t("Pilih berkas…", "Choose files…"), A::AddFiles, false)))
+            .child(stack().gap_1()
+                .child(self.note(self.t("Bunyi bawaan", "Built-in chimes")))
+                .child(chimes)));
         for (i, t) in d.media.iter().enumerate() {
             let act = |op| A::Track(i, op);
             root = root.child(
@@ -525,7 +730,14 @@ impl Ui<'_, '_> {
                                             .truncate()
                                             .child(format!("{:02}    {}", i + 1, t.title())),
                                     )
-                                    .child(self.note(t.path.clone()).truncate()),
+                                    .child(
+                                        self.note(if t.path.starts_with("/media/") {
+                                            self.t("Bunyi bawaan", "Built-in chime").to_owned()
+                                        } else {
+                                            t.path.clone()
+                                        })
+                                        .line_clamp(2),
+                                    ),
                             )
                             .child(self.button(
                                 self.t("Dengar", "Preview"),
@@ -545,13 +757,43 @@ impl Ui<'_, '_> {
                     )
                     .child(
                         line()
-                            .child(self.button("−5%", act(TrackOp::Softer), false))
-                            .child(format!("{}%", (t.volume * 100.).round() as u32))
-                            .child(self.button("+5%", act(TrackOp::Louder), false))
-                            .child(self.note(self.t("Ulang", "Repeat")))
-                            .child(self.button("−1", act(TrackOp::Less), false))
-                            .child(format!("{}×", t.loop_count.max(1)))
-                            .child(self.button("+1", act(TrackOp::More), false))
+                            .child(self.note(self.t("Volume", "Volume")))
+                            .child(
+                                self.control("−5%", act(TrackOp::Softer), false, t.volume > 0.)
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        self.t("Kurangi volume", "Lower volume"),
+                                        t.title()
+                                    )),
+                            )
+                            .child(
+                                self.badge(format!("{}%", (t.volume * 100.).round() as u32), false),
+                            )
+                            .child(
+                                self.control("+5%", act(TrackOp::Louder), false, t.volume < 1.)
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        self.t("Tambah volume", "Raise volume"),
+                                        t.title()
+                                    )),
+                            )
+                            .child(self.note(self.t("Pengulangan", "Repeats")))
+                            .child(
+                                self.control("−1", act(TrackOp::Less), false, t.loop_count > 1)
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        self.t("Kurangi pengulangan", "Fewer repeats"),
+                                        t.title()
+                                    )),
+                            )
+                            .child(self.badge(format!("{}×", t.loop_count.max(1)), false))
+                            .child(self.button("+1", act(TrackOp::More), false).aria_label(
+                                format!(
+                                    "{} · {}",
+                                    self.t("Tambah pengulangan", "More repeats"),
+                                    t.title()
+                                ),
+                            ))
                             .when(i > 0, |r| {
                                 r.child(self.button(
                                     self.t("Naik", "Move up"),
@@ -571,6 +813,33 @@ impl Ui<'_, '_> {
         }
         root
     }
+    #[cfg(target_os = "macos")]
+    fn startup_card(&self) -> Div {
+        self.card().child(self.title(self.t("Versi uji Mac","Mac test build")))
+            .child(self.note(self.t(
+            "Profil ini terpisah. Tutup jendela agar jadwal tetap berjalan di bar menu. Tekan ⌘Q untuk keluar. Buka SIPUTAR secara manual setelah masuk.",
+            "This build uses a separate profile. Close the window to keep schedules active in the menu bar. Press ⌘Q to quit. Open SIPUTAR manually after signing in."
+            )))
+    }
+    #[cfg(windows)]
+    fn startup_card(&self) -> Div {
+        let s = &self.m.config.settings;
+        self.card()
+            .child(self.title(self.t("Saat masuk Windows", "Windows sign-in")))
+            .child(self.note(self.t(
+                "Nonaktifkan penjadwal di aplikasi lama agar tidak memutar dua kali.",
+                "Disable the old app’s scheduler first so each announcement plays once.",
+            )))
+            .child(line().child(self.button(
+                if s.run_on_startup {
+                    self.t("Mulai di tray: ya", "Start in tray: on")
+                } else {
+                    self.t("Mulai di tray: tidak", "Start in tray: off")
+                },
+                A::Startup,
+                s.run_on_startup,
+            )))
+    }
     fn settings(&self) -> Div {
         let s = &self.m.config.settings;
         let theme = self.t("Tampilan", "Appearance");
@@ -582,10 +851,7 @@ impl Ui<'_, '_> {
                 .child(self.note(self.t("Bahasa","Language")))
                 .child(line().child(self.button("Bahasa Indonesia",A::Locale("id"),self.m.id()))
                     .child(self.button("English",A::Locale("en"),!self.m.id()))))
-            .child(self.card().child(self.title(self.t("Saat masuk Windows","Windows sign-in")))
-                .child(self.note(self.t("Nonaktifkan penjadwal di aplikasi lama agar tidak memutar dua kali.",
-                    "Disable the old app’s scheduler first so each announcement plays once.")))
-                .child(line().child(self.button(if s.run_on_startup{self.t("Mulai di tray: ya","Start in tray: on")}else{self.t("Mulai di tray: tidak","Start in tray: off")},A::Startup,s.run_on_startup))))
+            .child(self.startup_card())
             .child(self.card().child(self.title(self.t("Profil dan cadangan","Profile and backups")))
                 .child(self.note(self.m.profile.root.display().to_string()))
                 .child(self.note(self.t("Impor menyalin jadwal dan pengaturan, bukan berkas media atau kunci API. Data lama tetap utuh.",
@@ -593,13 +859,13 @@ impl Ui<'_, '_> {
                 .child(line().child(self.button(self.t("Impor JSON","Import JSON"),A::Import,false))
                     .child(self.button(self.t("Cadangkan JSON","Export backup"),A::Backup,false))))
             .child(self.card().child(self.title("ElevenLabs"))
-                .child(self.note(self.t("Kunci disimpan di Windows Credential Manager.","Keys stay in Windows Credential Manager.")))
+                .child(self.note(if cfg!(target_os="macos"){self.t("Kunci disimpan di Rantai Kunci Mac.","Keys stay in macOS Keychain.")}else{self.t("Kunci disimpan di Windows Credential Manager.","Keys stay in Windows Credential Manager.")}))
                 .child(line().child(self.button(self.t("Atur kunci","Set API key"),A::SetCredential,false))
                     .child(self.button(self.t("Salin kunci lama","Copy old key"),A::OldCredential,false))
                     .child(self.button(self.t("Hapus kunci","Remove key"),A::ForgetCredential,false)))
                 .child(self.note(speech::folder(s,&self.m.profile.root).display().to_string()))
                 .child(line().child(self.button(self.t("Pilih folder","Choose folder"),A::PickFolder,false)).child(self.button(self.t("Buka folder","Open folder"),A::OpenFolder,false))))
-            .child(self.note(format!("SIPUTAR Native   ·   {}   ·   Windows x64",env!("CARGO_PKG_VERSION"))))
+            .child(self.note(format!("SIPUTAR Native   ·   {}   ·   {}",env!("CARGO_PKG_VERSION"), if cfg!(target_os="macos") { "macOS · Apple Silicon" } else { "Windows x64" })))
     }
     fn speech(&self) -> Div {
         let m = self.m;
@@ -808,6 +1074,14 @@ impl Ui<'_, '_> {
                         )
                         .child(self.note(detail).truncate()),
                 )
+                .child(self.badge(
+                    if self.m.paused {
+                        self.t("Dijeda", "Paused")
+                    } else {
+                        self.t("Memutar", "Playing")
+                    },
+                    !self.m.paused,
+                ))
                 .child(self.note(time)),
         );
         if let Some(total) = total.filter(|v| *v > 0) {
@@ -828,7 +1102,10 @@ impl Ui<'_, '_> {
         }
         panel = panel.child(
             line()
-                .child(self.button("−5 s", A::Seek(-5), false))
+                .child(
+                    self.button("−5 s", A::Seek(-5), false)
+                        .aria_label(self.t("Mundur lima detik", "Back five seconds")),
+                )
                 .child(self.button(
                     if self.m.paused {
                         self.t("Lanjut", "Resume")
@@ -838,10 +1115,20 @@ impl Ui<'_, '_> {
                     A::Pause,
                     true,
                 ))
-                .child(self.button("+5 s", A::Seek(5), false))
+                .child(
+                    self.button("+5 s", A::Seek(5), false)
+                        .aria_label(self.t("Maju lima detik", "Forward five seconds")),
+                )
                 .child(self.button(self.t("Ulang", "Restart"), A::Restart, false))
                 .child(self.button(self.t("Lewati", "Skip"), A::Next, false))
-                .child(self.button(self.t("Stop", "Stop"), A::Stop, false)),
+                .child(
+                    self.button(self.t("Hentikan", "Stop"), A::Stop, false)
+                        .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                            "Meta+."
+                        } else {
+                            "Control+."
+                        }),
+                ),
         );
         if mini {
             panel = panel.child(self.note(self.t("Daftar putar", "Playlist")));
@@ -870,10 +1157,17 @@ impl Ui<'_, '_> {
                 );
             }
         } else {
-            list = list.child(self.note(self.t(
-                "Gunakan menu tray untuk membuka jadwal.",
-                "Open your schedules from the tray menu.",
-            )));
+            list = list.child(self.note(if cfg!(target_os = "macos") {
+                self.t(
+                    "Buka jadwal dari bar menu.",
+                    "Open your schedules from the menu bar.",
+                )
+            } else {
+                self.t(
+                    "Gunakan menu tray untuk membuka jadwal.",
+                    "Open your schedules from the tray menu.",
+                )
+            }));
         }
         stack()
             .flex_1()
@@ -965,18 +1259,20 @@ impl Render for Panel {
                     .child(ui.button(ui.t("Batal", "Cancel"), A::Cancel, false))
                     .child(
                         line()
-                            .when(!m.draft.media.is_empty(), |r| {
-                                r.child(ui.button(
-                                    ui.t("Pratinjau", "Preview playlist"),
-                                    A::Preview,
-                                    false,
-                                ))
-                            })
-                            .child(ui.button(
-                                ui.t("Simpan jadwal", "Save schedule"),
-                                A::Save,
-                                true,
-                            )),
+                            .child(ui.control(
+                                ui.t("Pratinjau daftar putar", "Preview playlist"),
+                                A::Preview,
+                                false,
+                                !m.draft.media.is_empty(),
+                            ))
+                            .child(
+                                ui.button(ui.t("Simpan jadwal", "Save schedule"), A::Save, true)
+                                    .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                        "Meta+S"
+                                    } else {
+                                        "Control+S"
+                                    }),
+                            ),
                     ),
             );
         }

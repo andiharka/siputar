@@ -68,6 +68,7 @@ pub enum Action {
     Retry,
     Theme(&'static str),
     Locale(&'static str),
+    #[cfg(windows)]
     Startup,
     Import,
     Backup,
@@ -123,6 +124,7 @@ pub struct Model {
     pub similarity: i32,
     pub speed: i32,
     pub busy: bool,
+    dialog_open: bool,
     pub speech_tx: async_channel::Sender<Result<speech::Response>>,
 }
 impl Model {
@@ -156,6 +158,7 @@ impl Model {
             similarity: 75,
             speed: 100,
             busy: false,
+            dialog_open: false,
             speech_tx,
         }
     }
@@ -182,7 +185,7 @@ impl Model {
                 self.paused = false;
                 self.progress = (0, None);
             }
-            Notice::Ended => {
+            Notice::Ended { .. } => {
                 self.now = None;
                 self.paused = false;
                 self.progress = (0, None);
@@ -209,7 +212,7 @@ impl Model {
         if let Err(err) = self.profile.save(&next) {
             if startup {
                 platform::startup(self.config.settings.run_on_startup)
-                    .context("Restore Windows sign-in setting")?;
+                    .context("Restore sign-in setting")?;
             }
             return Err(err);
         }
@@ -295,7 +298,71 @@ impl Model {
         }
         Ok(())
     }
+    /// AppKit native sheets (or synchronous fallback dialogs) must never run
+    /// while GPUI is updating the model. AppKit can deliver timer, playback
+    /// and other UI events before a dialog closes.
+    fn prompt<T: 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        wait: impl Future<Output = Result<Option<T>>> + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) -> Result<()> + 'static,
+    ) {
+        self.dialog_open = true;
+        cx.spawn(async move |weak, ax| {
+            let choice = wait.await;
+            let _ = ax.update(|cx| {
+                weak.update(cx, |m, cx| {
+                    m.dialog_open = false;
+                    let result = match choice {
+                        Ok(Some(v)) => apply(m, v, cx),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        m.feedback(format!("{e:#}"), true);
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+    fn confirm(
+        &mut self,
+        cx: &mut Context<Self>,
+        message: impl Into<String>,
+        apply: impl FnOnce(&mut Self, &mut Context<Self>) -> Result<()> + 'static,
+    ) {
+        let message = message.into();
+        self.prompt(
+            cx,
+            async move {
+                use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
+                let answer = AsyncMessageDialog::new()
+                    .set_title("SIPUTAR")
+                    .set_description(message)
+                    .set_buttons(MessageButtons::YesNo)
+                    .show()
+                    .await;
+                Ok((answer == MessageDialogResult::Yes).then_some(()))
+            },
+            move |m, (), cx| apply(m, cx),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    pub fn dialog_pending(&self) -> bool {
+        self.dialog_open
+    }
+    fn show_page(&mut self, dest: Page) {
+        self.page = dest;
+        if self.page == Page::Speech {
+            self.reload_local();
+        }
+    }
     pub fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.dialog_open && action != Action::Stop {
+            return;
+        }
         if action != Action::Dismiss {
             self.feedback = None;
         }
@@ -315,21 +382,20 @@ impl Model {
         };
         match action {
             Page(dest) => {
-                if self.page == crate::desktop::Page::Edit
-                    && dest != crate::desktop::Page::Edit
-                    && !platform::confirm(
-                        "SIPUTAR",
+                if self.page == crate::desktop::Page::Edit && dest != crate::desktop::Page::Edit {
+                    self.confirm(
+                        cx,
                         self.t(
                             "Buang perubahan yang belum disimpan?",
                             "Discard unsaved schedule changes?",
                         ),
-                    )
-                {
-                    return Ok(());
-                }
-                self.page = dest;
-                if self.page == crate::desktop::Page::Speech {
-                    self.reload_local();
+                        move |m, _| {
+                            m.show_page(dest);
+                            Ok(())
+                        },
+                    );
+                } else {
+                    self.show_page(dest);
                 }
             }
             New => self.edit(Schedule::default(), cx),
@@ -337,16 +403,18 @@ impl Model {
             Duplicate(i) => self.edit(sched(i)?.duplicate(), cx),
             Remove(i) => {
                 let old = sched(i)?;
-                if platform::confirm(
-                    "SIPUTAR",
-                    &format!("{} “{}”?", self.t("Hapus", "Delete"), old.title()),
-                ) {
-                    self.change(|c| {
-                        c.schedules.remove(i);
+                self.confirm(
+                    cx,
+                    format!("{} “{}”?", self.t("Hapus", "Delete"), old.title()),
+                    move |m, _| {
+                        m.change(|c| {
+                            c.schedules.retain(|s| s.id != old.id);
+                            Ok(())
+                        })?;
+                        m.feedback(m.t("Jadwal dihapus.", "Schedule removed."), false);
                         Ok(())
-                    })?;
-                    self.feedback(self.t("Jadwal dihapus.", "Schedule removed."), false);
-                }
+                    },
+                );
             }
             Play(i) => self.play(sched(i)?)?,
             Enabled(i) => {
@@ -399,15 +467,18 @@ impl Model {
                 "/media/{}",
                 CHIMES[n].0
             ))),
-            AddFiles => {
-                if let Some(paths) = picker().pick_files() {
-                    for path in paths {
-                        self.draft.media.push(siputar_desktop::Track::new(
-                            path.to_string_lossy().into_owned(),
+            AddFiles => self.prompt(
+                cx,
+                async { Ok(picker().pick_files().await) },
+                |m, files, _| {
+                    for file in files {
+                        m.draft.media.push(siputar_desktop::Track::new(
+                            file.path().to_string_lossy().into_owned(),
                         ));
                     }
-                }
-            }
+                    Ok(())
+                },
+            ),
             Track(i, op) => {
                 let media = &mut self.draft.media;
                 let len = media.len();
@@ -424,9 +495,21 @@ impl Model {
                     TrackOp::Louder => t.volume = (t.volume + 0.05).min(1.0),
                     TrackOp::Softer => t.volume = (t.volume - 0.05).max(0.0),
                     TrackOp::Replace => {
-                        if let Some(path) = picker().pick_file() {
-                            t.path = path.to_string_lossy().into_owned();
-                        }
+                        let id = t.id.clone();
+                        self.prompt(
+                            cx,
+                            async { Ok(picker().pick_file().await) },
+                            move |m, file, _| {
+                                let item = m
+                                    .draft
+                                    .media
+                                    .iter_mut()
+                                    .find(|t| t.id == id)
+                                    .context("Invalid track")?;
+                                item.path = file.path().to_string_lossy().into_owned();
+                                Ok(())
+                            },
+                        );
                     }
                     TrackOp::Preview => {
                         let mut one = t.clone();
@@ -487,6 +570,7 @@ impl Model {
                 c.settings.language = l.into();
                 Ok(())
             })?,
+            #[cfg(windows)]
             Startup => self.change(|c| {
                 c.settings.run_on_startup = !c.settings.run_on_startup;
                 Ok(())
@@ -496,58 +580,61 @@ impl Model {
                 let start = legacy
                     .parent()
                     .filter(|d| d.is_dir())
-                    .unwrap_or(&self.profile.root);
-                let Some(file) = rfd::FileDialog::new()
-                    .set_directory(start)
-                    .set_file_name("app-config.json")
-                    .add_filter("SIPUTAR", &["json"])
-                    .pick_file()
-                else {
-                    return Ok(());
-                };
-                let next = import_legacy(&file)?;
-                let message=format!("{} {}. {}",next.schedules.len(),self.t("jadwal","schedules"),self.t(
-                    "Ganti profil GPUI dan jeda penjadwal? Berkas asli tidak diubah. Tutup aplikasi lama sebelum mengaktifkan jadwal.",
-                    "Replace the GPUI profile and pause scheduling? The original stays intact. Quit the old app before resuming."));
-                if platform::confirm("SIPUTAR", &message) {
-                    self.change(|c| {
-                        *c = next;
+                    .unwrap_or(&self.profile.root)
+                    .to_path_buf();
+                self.prompt(cx,async move {
+                    Ok(rfd::AsyncFileDialog::new().set_directory(start).set_file_name("app-config.json")
+                        .add_filter("SIPUTAR",&["json"]).pick_file().await)
+                }, |m,file,cx| {
+                    let next=import_legacy(file.path())?;
+                    let message=format!("{} {}. {}",next.schedules.len(),m.t("jadwal","schedules"),m.t(
+                        "Ganti profil GPUI dan jeda penjadwal? Berkas asli tidak diubah. Tutup aplikasi lama sebelum mengaktifkan jadwal.",
+                        "Replace the GPUI profile and pause scheduling? The original stays intact. Quit the old app before resuming."));
+                    m.confirm(cx,message,move |m,_|{
+                        m.change(|c|{ *c=next; Ok(()) })?;
+                        m.player.send(Command::Stop)?;
+                        m.page=crate::desktop::Page::Schedules;
+                        m.feedback(m.t(
+                           "Data disalin. Tutup aplikasi lama lalu tekan Lanjutkan.",
+                           "Data copied. Quit the old app, then resume scheduling.",
+                        ),false);
                         Ok(())
-                    })?;
-                    self.player.send(Command::Stop)?;
-                    self.page = crate::desktop::Page::Schedules;
-                    self.feedback(
-                        self.t(
-                            "Data disalin. Tutup aplikasi lama lalu tekan Lanjutkan.",
-                            "Data copied. Quit the old app, then resume scheduling.",
-                        ),
-                        false,
-                    );
-                }
+                    });
+                    Ok(())
+                });
             }
-            Backup => {
-                if let Some(dest) = rfd::FileDialog::new()
-                    .set_file_name("SIPUTAR-backup.json")
-                    .add_filter("SIPUTAR", &["json"])
-                    .save_file()
-                {
+            Backup => self.prompt(
+                cx,
+                async {
+                    Ok(rfd::AsyncFileDialog::new()
+                        .set_file_name("SIPUTAR-backup.json")
+                        .add_filter("SIPUTAR", &["json"])
+                        .save_file()
+                        .await)
+                },
+                |m, file, _| {
                     use std::io::Write;
-                    let bytes =
-                        serde_json::to_vec_pretty(&serde_json::json!({"config":self.config}))?;
-                    let mut file = std::fs::OpenOptions::new()
+                    let bytes = serde_json::to_vec_pretty(&serde_json::json!({"config":m.config}))?;
+                    let mut out = std::fs::OpenOptions::new()
                         .create_new(true)
                         .write(true)
-                        .open(&dest)
+                        .open(file.path())
                         .context("Choose a new backup filename")?;
-                    file.write_all(&bytes)?;
-                    file.sync_all()?;
-                    self.feedback(self.t("Cadangan tersimpan.", "Backup saved."), false);
-                }
-            }
+                    out.write_all(&bytes)?;
+                    out.sync_all()?;
+                    m.feedback(m.t("Cadangan tersimpan.", "Backup saved."), false);
+                    Ok(())
+                },
+            ),
             OpenFolder => {
                 let path = speech::folder(&self.config.settings, &self.profile.root);
                 ensure!(path.is_absolute(), "Choose a folder");
                 std::fs::create_dir_all(&path)?;
+                #[cfg(target_os = "macos")]
+                std::process::Command::new("/usr/bin/open")
+                    .arg(&path)
+                    .spawn()?;
+                #[cfg(windows)]
                 std::process::Command::new(
                     std::env::var_os("SystemRoot")
                         .map(PathBuf::from)
@@ -557,51 +644,98 @@ impl Model {
                 .arg(path)
                 .spawn()?;
             }
-            PickFolder => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.change(|c| {
-                        c.settings.tts_audio_folder = path.to_string_lossy().into_owned();
+            PickFolder => self.prompt(
+                cx,
+                async { Ok(rfd::AsyncFileDialog::new().pick_folder().await) },
+                |m, file, _| {
+                    m.change(|c| {
+                        c.settings.tts_audio_folder = file.path().to_string_lossy().into_owned();
                         Ok(())
                     })?;
-                    self.reload_local();
-                }
-            }
-            SetCredential => {
-                if speech::ask_key()? {
-                    self.feedback(
-                        self.t(
-                            "Kunci disimpan di Windows.",
-                            "Saved in Windows Credential Manager.",
+                    m.reload_local();
+                    Ok(())
+                },
+            ),
+            SetCredential => self.prompt(
+                cx,
+                async { Ok(speech::ask_key()?.then_some(())) },
+                |m, (), _| {
+                    m.feedback(
+                        m.t(
+                            if cfg!(target_os = "macos") {
+                                "Kunci disimpan di Rantai Kunci Mac."
+                            } else {
+                                "Kunci disimpan di Windows."
+                            },
+                            if cfg!(target_os = "macos") {
+                                "Saved in macOS Keychain."
+                            } else {
+                                "Saved in Windows Credential Manager."
+                            },
                         ),
                         false,
                     );
-                }
-            }
+                    Ok(())
+                },
+            ),
             OldCredential => {
-                if platform::confirm(
-                    "SIPUTAR",
-                    self.t(
-                        "Salin kunci ElevenLabs dari SIPUTAR lama ke profil ini?",
-                        "Copy the old SIPUTAR ElevenLabs key to this profile?",
-                    ),
-                ) {
-                    speech::copy_old()?;
-                    self.feedback(self.t("Kunci disalin.", "Key copied."), false);
-                }
+                let msg = self.t(
+                    "Salin kunci ElevenLabs dari SIPUTAR lama ke profil ini?",
+                    "Copy the old SIPUTAR ElevenLabs key to this profile?",
+                );
+                self.prompt(
+                    cx,
+                    async move {
+                        use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
+                        if AsyncMessageDialog::new()
+                            .set_title("SIPUTAR")
+                            .set_description(msg)
+                            .set_buttons(MessageButtons::YesNo)
+                            .show()
+                            .await
+                            != MessageDialogResult::Yes
+                        {
+                            return Ok(None);
+                        }
+                        // The OS can itself display a Keychain confirmation.
+                        speech::copy_old()?;
+                        Ok(Some(()))
+                    },
+                    |m, (), _| {
+                        m.feedback(m.t("Kunci disalin.", "Key copied."), false);
+                        Ok(())
+                    },
+                );
             }
             ForgetCredential => {
-                if platform::confirm(
-                    "SIPUTAR",
-                    self.t(
-                        "Hapus kunci profil ini saja?",
-                        "Remove the API key from this profile only?",
-                    ),
-                ) {
-                    speech::clear_key()?;
-                    self.voices.clear();
-                    self.remote.clear();
-                    self.quota = None;
-                }
+                let msg = self.t(
+                    "Hapus kunci profil ini saja?",
+                    "Remove the API key from this profile only?",
+                );
+                self.prompt(
+                    cx,
+                    async move {
+                        use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
+                        if AsyncMessageDialog::new()
+                            .set_title("SIPUTAR")
+                            .set_description(msg)
+                            .set_buttons(MessageButtons::YesNo)
+                            .show()
+                            .await
+                            != MessageDialogResult::Yes
+                        {
+                            return Ok(None);
+                        }
+                        speech::clear_key()?;
+                        Ok(Some(()))
+                    },
+                    |m, (), _| {
+                        m.voices.clear();
+                        m.remote.clear();
+                        m.quota = None;
+                        Ok(())
+                    },
+                );
             }
             Refresh => self.speak(speech::Task::Voices)?,
             Remote => self.speak(speech::Task::FetchHistory)?,
@@ -666,18 +800,17 @@ impl Model {
                         "characters to ElevenLabs and use account credits?"
                     )
                 );
-                if platform::confirm("SIPUTAR", &msg) {
-                    self.speak(speech::Task::Generate {
-                        text,
-                        voice: s.last_selected_voice_id.clone(),
-                        model: model(&s.last_selected_model_id).into(),
-                        language: language(&s.last_selected_language).into(),
-                        folder: speech::folder(s, &self.profile.root),
-                        stability: self.stability as f64 / 100.,
-                        similarity: self.similarity as f64 / 100.,
-                        speed: self.speed as f64 / 100.,
-                    })?;
-                }
+                let task = speech::Task::Generate {
+                    text,
+                    voice: s.last_selected_voice_id.clone(),
+                    model: model(&s.last_selected_model_id).into(),
+                    language: language(&s.last_selected_language).into(),
+                    folder: speech::folder(s, &self.profile.root),
+                    stability: self.stability as f64 / 100.,
+                    similarity: self.similarity as f64 / 100.,
+                    speed: self.speed as f64 / 100.,
+                };
+                self.confirm(cx, msg, move |m, _| m.speak(task));
             }
             RefreshLocal => self.reload_local(),
             PlayFile(i) | AddFile(i) => {
@@ -708,8 +841,14 @@ pub fn model(name: &str) -> &str {
 pub fn language(lang: &str) -> &str {
     if lang == "en" { "en" } else { "id" }
 }
-fn picker() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter(
+fn picker() -> rfd::AsyncFileDialog {
+    #[cfg(target_os = "macos")]
+    return rfd::AsyncFileDialog::new().add_filter(
+        "Audio / Video",
+        &["mp3", "wav", "flac", "ogg", "mp4", "m4v", "mov"],
+    );
+    #[cfg(windows)]
+    rfd::AsyncFileDialog::new().add_filter(
         "Audio / Video",
         &[
             "mp3", "wav", "flac", "ogg", "mp4", "m4v", "mov", "avi", "wmv", "mpg", "mpeg",

@@ -9,8 +9,12 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Security::Credentials::*;
 const BASE: &str = "https://api.elevenlabs.io";
+#[cfg(target_os = "macos")]
+const SERVICE: &str = "com.disperpusip.siputar.gpui.mac-test";
+#[cfg(windows)]
 const SERVICE: &str = "com.disperpusip.siputar.gpui";
 const ACCOUNT: &str = "elevenlabs-api-key";
 const MAX_AUDIO: u64 = 48 * 1024 * 1024;
@@ -79,6 +83,32 @@ pub fn copy_old() -> Result<()> {
     entry()?.set_password(&existing)?;
     Ok(())
 }
+#[cfg(target_os = "macos")]
+pub fn ask_key() -> Result<bool> {
+    unsafe extern "C" {
+        fn siputar_prompt_api_key(buffer: *mut u8, capacity: usize) -> i32;
+    }
+    let mut buffer = [0u8; 1024];
+    // SAFETY: AppKit runs on the UI thread. The prompt copies at most this many bytes;
+    // the buffer is never exposed through arguments, environment, logs, or a file.
+    let n = unsafe { siputar_prompt_api_key(buffer.as_mut_ptr(), buffer.len()) };
+    let result = (|| {
+        if n == -1 {
+            return Ok(false);
+        }
+        ensure!(n > 0 && n as usize <= buffer.len(), "Enter a valid API key");
+        let key = std::str::from_utf8(&buffer[..n as usize])?.trim();
+        ensure!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
+            "Enter a valid API key"
+        );
+        entry()?.set_password(key)?;
+        Ok(true)
+    })();
+    buffer.fill(0);
+    result
+}
+#[cfg(windows)]
 pub fn ask_key() -> Result<bool> {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
