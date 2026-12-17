@@ -3,23 +3,111 @@
 #import <AVKit/AVKit.h>
 #import <math.h>
 
-// Only this native dialog sees user input. Never start a shell or put
-// credentials into argv. The caller persists the key in a separate keychain item.
-int siputar_prompt_api_key(unsigned char *storage, size_t capacity) {
+// Read the system animation preference without modifying any settings.
+bool siputar_reduce_motion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+
+// The app has no native Edit menu, so route Cmd+V within the key prompt.
+// AppKit still owns the masked editor. Only a deliberate shortcut/button reads
+// plain text, and nothing is sent to the operating system clipboard.
+@interface SIPUTARKeyAccessory : NSView
+@property(nonatomic, readonly) NSSecureTextField *keyField;
+@property(nonatomic, readonly) NSButton *pasteButton;
+- (instancetype)initWithIndonesian:(BOOL)idLocale
+                         capacity:(size_t)capacity
+                   testPasteboard:(NSPasteboard *)testPasteboard;
+- (void)pasteKey:(id)sender;
+- (void)clearKey;
+@end
+
+@implementation SIPUTARKeyAccessory {
+    size_t _capacity;
+    NSPasteboard *_testPasteboard;
+}
+
+- (instancetype)initWithIndonesian:(BOOL)idLocale
+                         capacity:(size_t)capacity
+                   testPasteboard:(NSPasteboard *)testPasteboard {
+    self = [super initWithFrame:NSMakeRect(0, 0, 382, 34)];
+    if (!self) return nil;
+    _capacity = capacity;
+    _testPasteboard = testPasteboard;
+    _keyField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 5, 278, 24)];
+    _keyField.placeholderString = idLocale ? @"Kunci API" : @"API key";
+    _keyField.accessibilityLabel = _keyField.placeholderString;
+    _pasteButton = [NSButton buttonWithTitle:(idLocale ? @"Tempel" : @"Paste")
+                                      target:self
+                                      action:@selector(pasteKey:)];
+    _pasteButton.frame = NSMakeRect(288, 0, 94, 34);
+    [self addSubview:_keyField];
+    [self addSubview:_pasteButton];
+    _keyField.nextKeyView = _pasteButton;
+    return self;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    const NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagControl
+        | NSEventModifierFlagOption | NSEventModifierFlagShift;
+    NSResponder *responder = self.window.firstResponder;
+    BOOL editingKey = responder && (responder == self.keyField || responder == self.keyField.currentEditor);
+    if (editingKey && event.type == NSEventTypeKeyDown
+        && (event.modifierFlags & mask) == NSEventModifierFlagCommand
+        && [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"v"]) {
+        [self pasteKey:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)pasteKey:(id)sender {
+    (void)sender;
+    NSPasteboard *board = _testPasteboard ?: NSPasteboard.generalPasteboard;
+    NSString *value = [[board stringForType:NSPasteboardTypeString]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!value.length || [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > _capacity) {
+        NSBeep();
+        return;
+    }
+    // Replace the whole key rather than appending to an earlier attempt.
+    // End the prior edit so its field editor can't overwrite the new value.
+    [self.keyField abortEditing];
+    self.keyField.stringValue = value;
+    [self.window makeFirstResponder:self.keyField];
+    NSText *editor = self.keyField.currentEditor;
+    if (editor) editor.selectedRange = NSMakeRange(value.length, 0);
+}
+
+- (void)clearKey {
+    NSText *editor = self.keyField.currentEditor;
+    if (editor) editor.string = @"";
+    [self.keyField abortEditing];
+    self.keyField.stringValue = @"";
+}
+@end
+
+// Only this dialog and the caller see the key. Never start a shell or put
+// credentials into argv. The caller persists a validated key in Keychain.
+int siputar_prompt_api_key(unsigned char *storage, size_t capacity, bool idLocale) {
     if (![NSThread isMainThread] || !storage || capacity < 1) return 0;
     @autoreleasepool {
         NSAlert *prompt = [NSAlert new];
-        prompt.messageText = @"ElevenLabs API key";
-        prompt.informativeText = @"Save this key to macOS Keychain for the SIPUTAR test profile only. No audio is generated now.";
-        NSSecureTextField *text = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 26)];
-        text.placeholderString = @"API key";
-        [prompt addButtonWithTitle:@"Save to Keychain"];
-        [prompt addButtonWithTitle:@"Cancel"];
-        prompt.accessoryView = text;
-        prompt.window.initialFirstResponder = text;
-        if ([prompt runModal] != NSAlertFirstButtonReturn) return -1;
-        NSData *bytes = [text.stringValue dataUsingEncoding:NSUTF8StringEncoding];
-        text.stringValue = @"";
+        prompt.messageText = idLocale ? @"Kunci API ElevenLabs" : @"ElevenLabs API key";
+        prompt.informativeText = idLocale
+            ? @"Ketik atau tempel kunci. Kunci disimpan di Rantai Kunci macOS, dan tidak ada audio yang dibuat sekarang."
+            : @"Type or paste the key. It is stored in macOS Keychain. This does not generate audio.";
+        SIPUTARKeyAccessory *accessory = [[SIPUTARKeyAccessory alloc]
+            initWithIndonesian:idLocale capacity:capacity testPasteboard:nil];
+        [prompt addButtonWithTitle:(idLocale ? @"Simpan ke Rantai Kunci" : @"Save to Keychain")];
+        [prompt addButtonWithTitle:(idLocale ? @"Batal" : @"Cancel")];
+        prompt.accessoryView = accessory;
+        prompt.window.initialFirstResponder = accessory.keyField;
+        NSModalResponse result = [prompt runModal];
+        [accessory.keyField validateEditing];
+        NSData *bytes = result == NSAlertFirstButtonReturn
+            ? [accessory.keyField.stringValue dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        [accessory clearKey];
+        if (result != NSAlertFirstButtonReturn) return -1;
         if (!bytes.length || bytes.length > capacity) return 0;
         [bytes getBytes:storage length:bytes.length];
         return (int)bytes.length;

@@ -20,7 +20,11 @@ A Windows CI run and the hardware checks below are required before deployment.
    or explicitly copy a saved legacy key. Choose **Speech → Load voices**,
    pick a voice, model and language, type text, and confirm the credit-using
    request. Local MP3s remain available offline. Refresh lists the first 100
-   files by descending filename; remote history lists up to 50 items on demand.
+   files by descending filename, with a saved text preview where available.
+   Preview text stays in the SIPUTAR profile and is not exported with MP3s.
+   Remote history shows up to 25 newest items, with one request per page.
+   The included balance updates after a generation attempt via a read-only
+   subscription request; if unavailable, any last known balance is marked stale.
    No key is needed for scheduling local files or playing chimes.
 
 **Keyboard:** Tab / Shift+Tab for focus, Enter / Space to activate, Ctrl+N for

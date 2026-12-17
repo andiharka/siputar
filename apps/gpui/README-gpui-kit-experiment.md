@@ -1,12 +1,52 @@
 # SIPUTAR GPUI Kit experiment
 
 This branch starts from SIPUTAR `310a8833bed788c32124103cca289a077f85028d`.
-It tests a single change: the schedule editor’s name and local-time row uses
-Longbridge’s GPUI Kit `Form` and `Field` layout. SIPUTAR still owns the input
-entities, one-minute buttons, validation, saving, and the shortcut/focus order.
-There is no change to scheduler data, file pickers, tray/menu bar, mini-player,
-playback, or window lifetime. The form uses ordinary labels and layout only;
-it does not start the Kit’s window root, overlay stack, theme or keybindings.
+It uses Longbridge's GPUI Kit for native controls, including the 24-hour
+segmented TimeField, and preserves SIPUTAR's native scheduling and playback.
+
+## Schedules and their detail window
+
+The dashboard has one full-width schedule list with prominent time and the
+status underneath it. Play Now, Duplicate and Delete stay in each card's top
+right. Activate a schedule title to open the native summary window used for
+new schedules; status and Add Media are available there. Choose
+the pencil beside its name or select **Time**, **Days**, **Playlist repeat**,
+**Reminders**, or its **On/Off** badge to edit just that attribute. Choose
+**Add Media** under the media list to choose or drop several local audio/video
+files into the same zone, or add a built-in sound. Unsupported files and folders
+are skipped. Added media does not play or write to disk automatically.
+The settings icon on a media row opens its volume slider and repeat stepper. **Apply** commits a popup's changes to the
+draft only; **Cancel**, Escape, or clicking the shaded backdrop rolls back
+just that popup. In the unsaved-changes prompt, the backdrop keeps editing. The
+Add Media popup distinguishes the gray Choose Files area from the purple,
+counted queue and its Add action. Adding to the schedule draft still
+requires a separate Save schedule to write the profile.
+
+Drag the title or number of a track, or use its keyboard-accessible
+up and down chevrons. Repeat controls stack their chevrons around the count;
+the volume slider works with pointer, arrows, and Home/End. Even repeated copies of the same file
+are independent playlist items. The scheduler and Mini Player are unchanged
+until the schedule is saved. A dirty draft is never silently replaced or
+discarded on close or quit. **Save schedule** writes it and returns to the
+selected row on the dashboard.
+
+## Settings
+
+Appearance and language use grouped Kit controls. Background operation,
+audio generation, and profile backups have separate, labeled groups. The
+existing import/export, startup, folder and credential flows stay the same;
+no key is read or displayed by Settings itself.
+
+## Playback status
+
+In each schedule card, the label underneath the time normally shows whether
+the schedule is enabled. The card for the current schedule replaces that
+label with Playing or Playback paused, then restores the enabled/disabled
+label after Stop or completion. It does not add a row or change any scheduling
+settings. The dashboard and Mini Player transport still label playback Active
+only while playing. A small decorative indicator animates only during
+playback and holds still when the operating system requests reduced motion.
+It is not a sound level meter.
 
 ## Dependencies and skills
 
@@ -49,12 +89,11 @@ This private candidate swaps the original text time box and adjacent minute
 buttons for Kit's actual TimeField. It is a time-only field, so it does not
 introduce a calendar or popover. Type digits, use left/right or Tab to move
 between the editable segments, or use up/down to adjust the selected segment.
-The default is a 24-hour HH:mm display. Previously saved times with explicit,
-nonzero seconds show the seconds segment so editing the name or playlist
-does not change their trigger. The stored scheduler format remains HH:mm:ss.
+The 24-hour field always displays HH:mm:ss, including a zero seconds segment.
+The stored scheduler format remains HH:mm:ss.
 
-The name input now participates in macOS keyboard traversal. Tab from name to
-the time's hour, then minute, and out if no seconds are shown. Save/cancel
+The name input participates in macOS keyboard traversal. In the time popup,
+move from the hour to minute to seconds, then the popup controls. Save/cancel
 still belong to SIPUTAR. The decorative clock is from Tabler Icons v3.40.0
 (MIT); see LICENSE-TABLER. No global Kit setup is required.
 
@@ -127,3 +166,55 @@ announcement with a 24-hour time including seconds). Compare the app window
 at 1024×684 and just below the split breakpoint in light and dark. Check the
 playback bar with a queued track and a paused track, and verify hover and
 accessible names for the 5-second controls, restart, skip and stop.
+
+
+## Tauri reference styling
+
+Uses the same SIPUTAR artwork and purple brand from the Tauri v0.8.2 header.
+Green means scheduling/playing is active; amber with explicit labels marks
+paused or off. The compact native timetable and selected playlist remain.
+Use the playlist’s Add Media or Default Chime shortcuts to start an edit;
+nothing is written to the schedule until Save. The Kit time field includes
+seconds for every time entry. The Mini Player shortcut uses the existing
+native window, focus, and transport. No new seek, audio, or scheduler engine
+is introduced; the Tauri scrubber itself was not ported. The four additional
+glyphs use the same Tabler 3.40.0 MIT notice.
+
+### Audio composer and Mac key paste
+
+Create Audio separates the announcement script, model/voice/language controls,
+and the estimate shown before the Generate confirmation. Use the multiline
+Kit composer for announcements with line breaks. Local recordings and
+ElevenLabs history stay available in the audio library below the composer.
+The normal confirmation and estimated-cost behavior are unchanged.
+
+On macOS, the native key prompt stays masked. Use Command+V in the field
+or the Paste button. Only saving a valid value writes to macOS Keychain;
+canceling leaves the saved key alone. Windows retains its standard
+Credential Manager prompt.
+
+## ElevenLabs announcements
+
+Set the key in Settings, then explicitly load **Models & voices**. SIPUTAR
+lists supported TTS choices from the provider catalog and preserves saved model
+and voice IDs even if they are not available to the current key. Eleven v3 uses
+its own defaults; v2 tuning is not sent on a v3 request. Flash v2.5 is an
+explicit option when offered, never an automatic fallback.
+
+The character count and approximate credit cost update as you type. If the key
+can't read subscription usage, the balance is shown as unavailable; the
+estimate is not the workspace or key quota and is not a billing quote. The
+confirmation identifies the model, voice and language before sending any text.
+SIPUTAR checks the output destination first and never retries generation
+automatically. On an uncertain result or a save failure, check ElevenLabs
+History before trying again. Local recordings can play and be scheduled
+without any further ElevenLabs calls.
+
+Protocol tests use local fixtures only; the app will not use a real API key
+or send fixture text during testing.
+
+The voice field uses GPUI Kit's searchable Select. It searches names and IDs locally, commits the selected provider ID, distinguishes duplicate names, and does not replace a missing or incompatible saved selection. History follows the [ElevenLabs list-history schema](https://elevenlabs.io/docs/api-reference/history/list): text and voice name may be missing or null. Items with valid download IDs remain accessible even without labels; malformed IDs cannot reach a download URL.
+
+Schedules, Create Audio, and Settings share a 1,120 logical-pixel centered content rail, with 20-pixel minimum gutters. The page header, toolbar, feedback, and playback strip align to the same rail. Audio switches to the two-column composer and library at 880 pixels of available content space. The separate schedule and mini-player windows keep their own layouts. This change introduces no animation.
+
+Feedback cues are local, paint-only accents: Ready to Add after the first successful file selection/drop into an empty pending queue (150 ms), a newly generated recording when its file and row are present (140 ms), and a successfully moved media row or surviving slot after removal (150 ms). They don't delay the action, add a hit target, replay on reload, or animate playback or window geometry. Reduced Motion, an unknown OS motion preference, and clipped or hidden targets use the same immediate result with no new animation frames. The application does not move focus for either Audio or Add Media feedback. If the focused playlist row is deleted, focus moves to the next row's Edit, the preceding row's Edit, or Add Media when the list is empty.

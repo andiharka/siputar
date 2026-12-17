@@ -1,5 +1,5 @@
 use crate::{
-    desktop::{Action, Desktop, Model, Panel},
+    desktop::{Action, Desktop, Model, Page, Panel, PanelKind, PopupKind, ScheduleView},
     input, platform,
     player::{Command, EndReason, Notice, Player},
     ui,
@@ -155,6 +155,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
     }
     input::bindings(cx);
     ui::bindings(cx);
+    cx.set_reduce_motion(platform::reduce_motion());
     if mode.testing() {
         let text = cx.text_system();
         let font = text.resolve_font(&gpui::font(".SystemUIFont"));
@@ -177,8 +178,21 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
         model: model.clone(),
         main: None,
         mini: None,
+        schedule: None,
         tray,
     });
+    cx.on_window_closed(|cx, id| {
+        let d = cx.global::<Desktop>();
+        if d.schedule.is_some_and(|handle| handle.window_id() == id) {
+            let model = d.model.clone();
+            cx.global_mut::<Desktop>().schedule = None;
+            model.update(cx, |m, cx| {
+                m.reset_schedule_view();
+                cx.notify();
+            });
+        }
+    })
+    .detach();
     #[cfg(target_os = "macos")]
     apple_menu(cx, !mode.testing() && mode == Mode::Normal);
     let (menu_tx, menu_rx) = async_channel::unbounded();
@@ -198,8 +212,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                     }
                     "stop" => model.read(cx).player.send(Command::Stop),
                     "quit" => {
-                        let _ = model.read(cx).player.send(Command::Shutdown);
-                        cx.quit();
+                        model.update(cx, |m, cx| m.act(Action::Quit, cx));
                         Ok(())
                     }
                     _ => Ok(()),
@@ -222,11 +235,15 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
             // after GPUI startup so slow runner initialization cannot miss it.
             model.update(cx, |m, cx| -> Result<()> {
                 m.act(Action::New, cx);
+                m.act(Action::OpenPopup(PopupKind::Media), cx);
                 m.act(Action::Chime(0), cx);
                 m.act(Action::Chime(1), cx);
+                m.act(Action::ApplyPopup, cx);
                 let lifecycle = cfg!(target_os = "macos") && mode == Mode::Smoke;
                 if lifecycle {
+                    m.act(Action::OpenPopup(PopupKind::Track(0)), cx);
                     m.act(Action::Track(0, crate::desktop::TrackOp::More), cx);
+                    m.act(Action::ApplyPopup, cx);
                 } else {
                     m.act(Action::Track(1, crate::desktop::TrackOp::Remove), cx);
                 }
@@ -262,7 +279,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
             cx.update(|cx| {
                 let m = cx.global::<Desktop>().model.clone();
                 m.update(cx, |m, cx| {
-                    if let Err(e) = m.response(response) {
+                    if let Err(e) = m.response_for(response) {
                         m.feedback(format!("ElevenLabs: {e:#}"), true);
                     }
                     cx.notify();
@@ -275,6 +292,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
         loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             cx.update(|cx| {
+                cx.set_reduce_motion(platform::reduce_motion());
                 let state = cx.global::<Desktop>();
                 let m = state.model.clone();
                 let label = if m.read(cx).config.paused {
@@ -521,6 +539,14 @@ fn mac_assert<T>(result: Result<T>) -> T {
     }
 }
 
+pub(crate) fn open_mini_from_dashboard(cx: &mut App) {
+    if cx.has_global::<Desktop>()
+        && let Err(error) = open(true, true, true, cx)
+    {
+        report_error(cx, format!("{error:#}"));
+    }
+}
+
 fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandle<Panel>> {
     let d = cx.global::<Desktop>();
     let model = d.model.clone();
@@ -587,7 +613,20 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
             is_minimizable: !(cfg!(target_os = "macos") && mini),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| Panel::new(model, mini, window, cx)),
+        move |window, cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    model,
+                    if mini {
+                        PanelKind::Mini
+                    } else {
+                        PanelKind::Dashboard
+                    },
+                    window,
+                    cx,
+                )
+            })
+        },
     )?;
     if mini {
         #[cfg(windows)]
@@ -604,6 +643,151 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
     }
     Ok(handle)
 }
+/// Defer actual native window work until the originating model/window update
+/// has returned. A single handle is shared by read-only details and the form.
+pub(crate) fn present_schedule(cx: &mut App) {
+    cx.defer(|cx| {
+        if !cx.has_global::<Desktop>() {
+            return;
+        }
+        let d = cx.global::<Desktop>();
+        let model = d.model.clone();
+        if matches!(model.read(cx).schedule_view, ScheduleView::Closed) {
+            return;
+        }
+        if let Err(error) = schedule_window(cx) {
+            model.update(cx, |m, cx| {
+                m.feedback(format!("SIPUTAR: {error:#}"), true);
+                cx.notify();
+            });
+        }
+    });
+}
+
+fn schedule_window(cx: &mut App) -> Result<WindowHandle<Panel>> {
+    if let Some(handle) = cx.global::<Desktop>().schedule
+        && handle.update(cx, |_, w, _| w.activate_window()).is_ok()
+    {
+        return Ok(handle);
+    }
+    let d = cx.global::<Desktop>();
+    let model = d.model.clone();
+    let display = d
+        .main
+        .and_then(|main| main.update(cx, |_, w, cx| w.display(cx)).ok().flatten())
+        .or_else(|| cx.primary_display());
+    let display_id = display.as_ref().map(|display| display.id());
+    let available = display.as_ref().map(|display| display.bounds().size);
+    let preferred = size(px(780.), px(704.));
+    let minimum = size(px(600.), px(480.));
+    let editor_size = available.map_or(preferred, |screen| {
+        size(
+            preferred
+                .width
+                .min(screen.width - px(24.))
+                .max(minimum.width),
+            preferred
+                .height
+                .min(screen.height - px(82.))
+                .max(minimum.height),
+        )
+    });
+    let handle = cx.open_window(
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("SIPUTAR".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                display_id,
+                editor_size,
+                cx,
+            ))),
+            window_min_size: Some(minimum),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let id = window.window_handle().window_id();
+            window.on_window_should_close(cx, move |_, cx| {
+                // Veto the immediate title-bar close. Dispatch on the next
+                // native turn, outside AppKit/Win32's close callback.
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| {
+                        if cx
+                            .global::<Desktop>()
+                            .schedule
+                            .is_some_and(|handle| handle.window_id() == id)
+                        {
+                            request_schedule_close(cx);
+                        }
+                    });
+                })
+                .detach();
+                false
+            });
+            cx.new(|cx| Panel::new(model, PanelKind::Schedule, window, cx))
+        },
+    )?;
+    cx.global_mut::<Desktop>().schedule = Some(handle);
+    Ok(handle)
+}
+
+fn request_schedule_close(cx: &mut App) {
+    let model = cx.global::<Desktop>().model.clone();
+    model.update(cx, |m, cx| m.act(Action::Cancel, cx));
+}
+
+pub(crate) fn close_schedule(cx: &mut App) {
+    cx.defer(|cx| {
+        if !cx.has_global::<Desktop>() {
+            return;
+        }
+        // A different schedule may have been deliberately opened since the
+        // close was requested. Leave the newly chosen content alone.
+        if !matches!(
+            cx.global::<Desktop>().model.read(cx).schedule_view,
+            ScheduleView::Closed
+        ) {
+            return;
+        }
+        let Some(handle) = cx.global_mut::<Desktop>().schedule.take() else {
+            return;
+        };
+        let was_active = handle
+            .update(cx, |_, w, _| {
+                let active = w.is_window_active();
+                w.remove_window();
+                active
+            })
+            .unwrap_or_default();
+        let d = cx.global::<Desktop>();
+        if let Some(main) = d.main {
+            let model = d.model.clone();
+            let _ = main.update(cx, |panel, w, cx| {
+                if was_active {
+                    w.activate_window();
+                }
+                // Preserve other pages' focus when the form was opened from
+                // speech generation or a keyboard shortcut.
+                let m = model.read(cx);
+                if m.page == Page::Schedules
+                    && let Some(id) = m.inspected.clone()
+                {
+                    let item = m.config.schedules.iter().position(|s| s.id == id);
+                    panel.sync_row_focus(cx);
+                    if let (Some(ix), Some(row)) = (item, panel.row_focus.get(&id)) {
+                        panel.list_scroll.scroll_to_item(ix + 2);
+                        w.focus(row, cx);
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[cfg(windows)]
 fn topmost(window: &gpui::Window) -> Result<()> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -675,17 +859,20 @@ gpui::actions!(
 fn apple_menu(cx: &mut App, foreground: bool) {
     use gpui::{KeyBinding, Menu, MenuItem};
     cx.on_action(|_: &QuitNative, cx| {
-        let _ = cx
-            .global::<Desktop>()
-            .model
-            .read(cx)
-            .player
-            .send(Command::Shutdown);
-        cx.quit();
+        let model = cx.global::<Desktop>().model.clone();
+        model.update(cx, |m, cx| m.act(Action::Quit, cx));
     });
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if cx
+                .global::<Desktop>()
+                .schedule
+                .is_some_and(|schedule| schedule.window_id() == handle.window_id())
+            {
+                request_schedule_close(cx);
+            } else {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
         }
     });
     cx.on_action(|_: &OpenSchedules, cx| {
@@ -744,7 +931,17 @@ fn cancel_dialog_smoke(model: gpui::Entity<Model>, cx: &mut App) {
     unsafe extern "C" {
         fn siputar_smoke_cancel_panel() -> bool;
     }
-    model.update(cx, |m, cx| m.act(Action::AddFiles, cx));
+    model.update(cx, |m, cx| {
+        m.config.schedules.push(siputar_desktop::Schedule {
+            name: Some("Native picker fixture".into()),
+            enabled: false,
+            ..Default::default()
+        });
+        m.act(Action::Details(0), cx);
+        m.act(Action::OpenPopup(PopupKind::Media), cx);
+    });
+    let chooser = model.clone();
+    cx.defer(move |cx| chooser.update(cx, |m, cx| m.act(Action::AddFiles, cx)));
     cx.spawn(async move |ax| {
         // Wait for the real file picker. Notify in an independent GPUI
         // callback while that native dialog is open.
@@ -767,7 +964,10 @@ fn cancel_dialog_smoke(model: gpui::Entity<Model>, cx: &mut App) {
                 ax.background_executor().timer(Duration::from_millis(200)).await;
                 let done=ax.update(|cx| {
                     let m=model.read(cx);
-                    !m.dialog_pending() && m.draft.media.is_empty()
+                    !m.dialog_pending()
+                        && m.editing()
+                        && m.draft.media.is_empty()
+                        && m.inspected.as_deref() == Some(m.draft.id.as_str())
                 });
                 if done {
                     println!("File picker stayed responsive during a separate UI update and cancelled cleanly");

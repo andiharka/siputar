@@ -8,6 +8,28 @@ use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, KEY_WRITE},
 };
+pub fn reduce_motion() -> bool {
+    // Preserve the pre-existing policy for the playback equalizer.
+    motion_preference().unwrap_or(false)
+}
+
+pub fn motion_preference() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animate = 1_i32;
+    // SAFETY: this read-only system query writes one Win32 BOOL to our local.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut i32).cast(),
+            0,
+        )
+    };
+    (ok != 0).then_some(animate == 0)
+}
+
 pub fn app_data() -> Result<PathBuf> {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)

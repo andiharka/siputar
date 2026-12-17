@@ -1,7 +1,13 @@
 #[cfg(any(windows, target_os = "macos", test))]
 mod audio_seek;
+#[cfg(any(windows, target_os = "macos", test))]
+mod audio_workspace;
+#[cfg(any(windows, target_os = "macos", test))]
+mod dashboard_layout;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
+#[cfg(any(windows, target_os = "macos", test))]
+mod feedback_motion;
 #[cfg(any(windows, target_os = "macos"))]
 mod input;
 #[cfg(target_os = "macos")]
@@ -19,6 +25,8 @@ mod player;
 mod schedule_workspace;
 #[cfg(any(windows, target_os = "macos"))]
 mod speech;
+#[cfg(any(windows, target_os = "macos", test))]
+mod speech_protocol;
 #[cfg(any(windows, target_os = "macos"))]
 mod ui;
 #[cfg(any(windows, target_os = "macos"))]

@@ -1,8 +1,11 @@
-//! Explicit requests only. No key appears in a URL, JSON profile, or log.
+//! Explicit generation and read-only account requests. No key appears in a URL, profile, or log.
+use crate::speech_protocol::{
+    self, Catalog, GenerateRequest, HistoryPage, ModelSpec, ServiceError, Usage, VoicePage,
+};
 use anyhow::{Context, Result, bail, ensure};
 use keyring::Entry;
 use reqwest::{blocking::Client, header::HeaderValue, redirect::Policy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siputar_desktop::Settings;
 use std::{
     io::{Read, Write},
@@ -19,53 +22,31 @@ const SERVICE: &str = "com.disperpusip.siputar.gpui";
 const ACCOUNT: &str = "elevenlabs-api-key";
 const MAX_AUDIO: u64 = 48 * 1024 * 1024;
 
-#[derive(Deserialize, Clone, Debug)]
-pub struct Voice {
-    pub voice_id: String,
-    pub name: String,
-}
-#[derive(Deserialize)]
-struct Catalog {
-    voices: Vec<Voice>,
-}
-#[derive(Deserialize)]
-pub struct Usage {
-    pub character_count: u64,
-    pub character_limit: u64,
-}
 pub enum Task {
-    Voices,
+    Load,
     Generate {
-        text: String,
-        voice: String,
-        model: String,
-        language: String,
+        request: GenerateRequest,
         folder: PathBuf,
-        stability: f64,
-        similarity: f64,
-        speed: f64,
+        scripts: PathBuf,
     },
-    FetchHistory,
+    RefreshUsage,
+    FetchHistory(Option<String>),
     Retrieve {
         item: String,
+        text: Option<String>,
         folder: PathBuf,
+        scripts: PathBuf,
     },
 }
-#[derive(Clone, Deserialize)]
-pub struct HistoryItem {
-    pub history_item_id: String,
-    pub text: String,
-    pub voice_name: String,
-}
-#[derive(Deserialize)]
-struct History {
-    history: Vec<HistoryItem>,
-}
 pub enum Response {
-    Loaded(Vec<Voice>, Option<Usage>),
+    Loaded(Catalog),
+    Generated(PathBuf),
     Saved(PathBuf),
-    History(Vec<HistoryItem>),
+    History(HistoryPage),
+    Usage(Option<Usage>),
+    ScriptNotSaved(PathBuf, bool),
 }
+pub type Completion = (u64, Result<Response>);
 
 fn entry() -> Result<Entry> {
     Ok(Entry::new(SERVICE, ACCOUNT)?)
@@ -84,14 +65,26 @@ pub fn copy_old() -> Result<()> {
     Ok(())
 }
 #[cfg(target_os = "macos")]
-pub fn ask_key() -> Result<bool> {
+pub fn ask_key(indonesian: bool) -> Result<bool> {
     unsafe extern "C" {
-        fn siputar_prompt_api_key(buffer: *mut u8, capacity: usize) -> i32;
+        fn siputar_prompt_api_key(buffer: *mut u8, capacity: usize, indonesian: bool) -> i32;
     }
     let mut buffer = [0u8; 1024];
     // SAFETY: AppKit runs on the UI thread. The prompt copies at most this many bytes;
     // the buffer is never exposed through arguments, environment, logs, or a file.
-    let n = unsafe { siputar_prompt_api_key(buffer.as_mut_ptr(), buffer.len()) };
+    let n = unsafe { siputar_prompt_api_key(buffer.as_mut_ptr(), buffer.len(), indonesian) };
+    finish_key_prompt(&mut buffer, n, |key| {
+        entry()?.set_password(key)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn finish_key_prompt(
+    buffer: &mut [u8],
+    n: i32,
+    save: impl FnOnce(&str) -> Result<()>,
+) -> Result<bool> {
     let result = (|| {
         if n == -1 {
             return Ok(false);
@@ -102,14 +95,106 @@ pub fn ask_key() -> Result<bool> {
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
             "Enter a valid API key"
         );
-        entry()?.set_password(key)?;
+        save(key)?;
         Ok(true)
     })();
-    buffer.fill(0);
+    for byte in buffer {
+        // SAFETY: Each byte is in this uniquely borrowed stack buffer. Volatile
+        // writes keep the wipe from being removed as a dead store.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
     result
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canceled_or_invalid_key_never_reaches_storage() {
+        for (sample, length, canceled) in [
+            (b"example-only".as_slice(), -1, true),
+            (b"no spaces allowed".as_slice(), 17, false),
+            (b" ".as_slice(), 1, false),
+            (b"x".as_slice(), 5, false),
+        ] {
+            let mut data = sample.to_vec();
+            let result = finish_key_prompt(&mut data, length, |_| panic!("Must not save"));
+            if canceled {
+                assert!(!result.unwrap());
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(data.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn recording_source_is_local_exact_and_never_exposed_in_export_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("ExportedAudio");
+        let recording = audio.join("SIPUTAR-fictional.mp3");
+        let scripts = script_folder(&root.path().join("PrivateProfile"));
+        std::fs::create_dir(&audio).unwrap();
+        std::fs::write(&recording, b"fictional").unwrap();
+        assert!(recording_excerpt(&recording, &scripts).is_none());
+        assert!(matches!(
+            saved_recording(
+                recording.clone(),
+                &scripts,
+                Some("Buka perpustakaan.\nSelamat datang."),
+                true
+            ),
+            Response::Generated(_)
+        ));
+        assert_eq!(
+            recording_excerpt(&recording, &scripts).as_deref(),
+            Some("Buka perpustakaan. Selamat datang.")
+        );
+        assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 1);
+        assert!(
+            recording_excerpt(
+                &root
+                    .path()
+                    .join("Other")
+                    .join(recording.file_name().unwrap()),
+                &scripts
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            saved_recording(recording.clone(), &scripts, Some("Do not overwrite"), false),
+            Response::ScriptNotSaved(_, false)
+        ));
+        assert!(recording.is_file());
+        assert_eq!(
+            recording_excerpt(&recording, &scripts).as_deref(),
+            Some("Buka perpustakaan. Selamat datang.")
+        );
+        std::fs::write(script_file(&recording, &scripts).unwrap(), b"{bad").unwrap();
+        assert!(recording_excerpt(&recording, &scripts).is_none());
+    }
+
+    #[test]
+    fn accepted_fictional_key_reaches_only_injected_storage_once() {
+        let mut data = *b" demo-fixture-only ";
+        let mut saved = 0;
+        let len = data.len() as i32;
+        assert!(
+            finish_key_prompt(&mut data, len, |key| {
+                assert!(key == "demo-fixture-only");
+                saved += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(saved, 1);
+        assert!(data.iter().all(|&byte| byte == 0));
+    }
+}
+
 #[cfg(windows)]
-pub fn ask_key() -> Result<bool> {
+pub fn ask_key(_indonesian: bool) -> Result<bool> {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
@@ -188,19 +273,32 @@ fn web() -> Result<(Client, HeaderValue)> {
         Client::builder()
             .https_only(true)
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(75))
             .build()?,
         value,
     ))
 }
-fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|v| v.is_ascii_alphanumeric() || v == b'-' || v == b'_')
+fn status(mut response: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
+    let http = response.status();
+    if http.is_success() {
+        return Ok(response);
+    }
+    let mut bytes = Vec::new();
+    let _ = (&mut response).take(16 * 1024).read_to_end(&mut bytes);
+    Err(ServiceError::classify(http.as_u16(), &bytes).into())
 }
-fn store_audio(response: reqwest::blocking::Response, root: PathBuf) -> Result<Response> {
-    let response = response.error_for_status()?;
+
+fn decode<T: DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
+    let bytes = status(response)?.take(8 * 1024 * 1024);
+    serde_json::from_reader(bytes).context("Invalid ElevenLabs response")
+}
+
+fn store_audio(
+    response: reqwest::blocking::Response,
+    root: PathBuf,
+    mut temp: tempfile::NamedTempFile,
+) -> Result<PathBuf> {
     let mime = response
         .headers()
         .get("content-type")
@@ -210,9 +308,6 @@ fn store_audio(response: reqwest::blocking::Response, root: PathBuf) -> Result<R
         mime.starts_with("audio/") || mime.starts_with("application/octet-stream"),
         "The response wasn’t audio"
     );
-    ensure!(root.is_absolute(), "Select a local audio folder");
-    std::fs::create_dir_all(&root).context("Create audio folder")?;
-    let mut temp = tempfile::NamedTempFile::new_in(&root)?;
     let bytes = std::io::copy(&mut response.take(MAX_AUDIO + 1), &mut temp)?;
     ensure!((128..=MAX_AUDIO).contains(&bytes), "Invalid audio size");
     temp.flush()?;
@@ -227,82 +322,185 @@ fn store_audio(response: reqwest::blocking::Response, root: PathBuf) -> Result<R
         &uuid::Uuid::new_v4().to_string()[..8]
     ));
     temp.persist_noclobber(&file).map_err(|e| e.error)?;
-    Ok(Response::Saved(file))
+    Ok(file)
 }
+fn fetch_usage(client: &Client, key: HeaderValue) -> Option<Usage> {
+    client
+        .get(format!("{BASE}/v1/user/subscription"))
+        .header("xi-api-key", key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .ok()
+        .and_then(|response| decode::<Usage>(response).ok())
+}
+
 pub fn run(task: Task) -> Result<Response> {
     let (client, key) = web()?;
     match task {
-        Task::Voices => {
-            let list: Catalog = client
-                .get(format!("{BASE}/v1/voices"))
-                .header("xi-api-key", key.clone())
-                .send()?
-                .error_for_status()?
-                .json()?;
-            let usage = client
-                .get(format!("{BASE}/v1/user/subscription"))
-                .header("xi-api-key", key)
-                .send()
-                .ok()
-                .and_then(|r| r.error_for_status().ok())
-                .and_then(|r| r.json::<Usage>().ok());
-            ensure!(!list.voices.is_empty(), "No ElevenLabs voices available");
-            Ok(Response::Loaded(list.voices, usage))
+        Task::Load => {
+            let models: Vec<ModelSpec> = decode(
+                client
+                    .get(format!("{BASE}/v1/models"))
+                    .header("xi-api-key", key.clone())
+                    .send()?,
+            )?;
+            let voices = speech_protocol::paged_voices(|token| {
+                let mut url = reqwest::Url::parse(&format!("{BASE}/v2/voices"))?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    query
+                        .append_pair("page_size", "100")
+                        .append_pair("include_custom_rates", "false")
+                        .append_pair("include_total_count", "false");
+                    if let Some(token) = token {
+                        query.append_pair("next_page_token", token);
+                    }
+                }
+                decode::<VoicePage>(client.get(url).header("xi-api-key", key.clone()).send()?)
+            })?;
+            // An optional User/Subscription read scope must not stop a working
+            // Voices + Text to Speech key. Missing balance is always unknown.
+            let usage = fetch_usage(&client, key);
+            Ok(Response::Loaded(Catalog {
+                models,
+                voices,
+                usage,
+            }))
         }
         Task::Generate {
-            text,
-            voice,
-            model,
-            language,
+            request,
             folder,
-            stability,
-            similarity,
-            speed,
+            scripts,
+        } => speech_protocol::with_audio_output(&folder, |temp| {
+            let result = status(
+                client
+                    .post(format!("{BASE}{}", request.path))
+                    .header("xi-api-key", key)
+                    .json(&request.body)
+                    .send()
+                    .map_err(|_| ServiceError::Uncertain)?,
+            )?;
+            let path =
+                store_audio(result, folder.clone(), temp).map_err(|_| ServiceError::AudioSave)?;
+            Ok(saved_recording(
+                path,
+                &scripts,
+                request.body["text"].as_str(),
+                true,
+            ))
+        }),
+        Task::RefreshUsage => Ok(Response::Usage(fetch_usage(&client, key))),
+        Task::FetchHistory(cursor) => {
+            let mut url = reqwest::Url::parse(&format!("{BASE}/v1/history"))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("page_size", &speech_protocol::HISTORY_PAGE_SIZE.to_string())
+                    .append_pair("sort_direction", "desc");
+                if let Some(id) = &cursor {
+                    ensure!(speech_protocol::valid_id(id), "Invalid history cursor");
+                    q.append_pair("start_after_history_item_id", id);
+                }
+            }
+            let response = status(client.get(url).header("xi-api-key", key).send()?)?;
+            let mut page = HistoryPage::decode(response.take(8 * 1024 * 1024))?;
+            if page.next == cursor {
+                page.next = None;
+            }
+            Ok(Response::History(page))
+        }
+        Task::Retrieve {
+            item,
+            text,
+            folder,
+            scripts,
         } => {
-            ensure!(
-                valid_id(&voice) && valid_id(&model),
-                "Select a voice and a model"
-            );
-            ensure!(
-                !text.trim().is_empty() && text.chars().count() <= 5000,
-                "Enter 1–5000 characters"
-            );
-            ensure!(
-                ["id", "en"].contains(&language.as_str()),
-                "Choose Indonesian or English"
-            );
-            let body = serde_json::json!({"text":text,"model_id":model,"language_code":language,"voice_settings":{"stability":stability,"similarity_boost":similarity,"speed":speed}});
-            let result = client
-                .post(format!(
-                    "{BASE}/v1/text-to-speech/{voice}?output_format=mp3_44100_128"
-                ))
-                .header("xi-api-key", key)
-                .json(&body)
-                .send()?;
-            store_audio(result, folder)
-        }
-        Task::FetchHistory => {
-            let history: History = client
-                .get(format!("{BASE}/v1/history?page_size=50"))
-                .header("xi-api-key", key)
-                .send()?
-                .error_for_status()?
-                .json()?;
-            Ok(Response::History(history.history))
-        }
-        Task::Retrieve { item, folder } => {
-            if !valid_id(&item) {
+            if !speech_protocol::valid_id(&item) {
                 bail!("Invalid history item");
             }
-            let response = client
-                .get(format!("{BASE}/v1/history/{item}/audio"))
-                .header("xi-api-key", key)
-                .send()?;
-            store_audio(response, folder)
+            let temp = speech_protocol::prepare_audio(&folder)?;
+            let response = status(
+                client
+                    .get(format!("{BASE}/v1/history/{item}/audio"))
+                    .header("xi-api-key", key)
+                    .send()?,
+            )?;
+            let path = store_audio(response, folder, temp)?;
+            Ok(saved_recording(path, &scripts, text.as_deref(), false))
         }
     }
 }
-/// Only the filenames are indexed. Text and credentials are not copied to logs.
+// Keep scripts in the app profile, not beside exported audio in a folder
+// that might be shared. Older recordings without a match stay playable.
+const MAX_SCRIPT_BYTES: u64 = 512 * 1024;
+const MAX_SCRIPT_JSON: u64 = MAX_SCRIPT_BYTES * 6 + 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct RecordingScript {
+    recording: PathBuf,
+    text: String,
+}
+
+pub fn script_folder(root: &Path) -> PathBuf {
+    root.join("RecordingScripts")
+}
+
+fn script_file(recording: &Path, scripts: &Path) -> Option<PathBuf> {
+    let mut name = recording.file_name()?.to_os_string();
+    name.push(".json");
+    Some(scripts.join(name))
+}
+
+fn saved_recording(
+    path: PathBuf,
+    scripts: &Path,
+    source: Option<&str>,
+    generated: bool,
+) -> Response {
+    if let Some(text) = source.filter(|s| !s.trim().is_empty())
+        && write_script(&path, scripts, text).is_err()
+    {
+        return Response::ScriptNotSaved(path, generated);
+    }
+    if generated {
+        Response::Generated(path)
+    } else {
+        Response::Saved(path)
+    }
+}
+
+fn write_script(recording: &Path, scripts: &Path, text: &str) -> Result<()> {
+    ensure!(text.len() as u64 <= MAX_SCRIPT_BYTES, "Script is too large");
+    let path = script_file(recording, scripts).context("Invalid recording path")?;
+    std::fs::create_dir_all(scripts)?;
+    let mut temp = tempfile::NamedTempFile::new_in(scripts)?;
+    serde_json::to_writer(
+        &mut temp,
+        &RecordingScript {
+            recording: recording.to_path_buf(),
+            text: text.into(),
+        },
+    )?;
+    temp.flush()?;
+    temp.persist_noclobber(&path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub fn recording_excerpt(recording: &Path, scripts: &Path) -> Option<String> {
+    let script = script_file(recording, scripts)?;
+    let metadata = std::fs::symlink_metadata(&script).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SCRIPT_JSON {
+        return None;
+    }
+    let body: RecordingScript =
+        serde_json::from_reader(std::fs::File::open(script).ok()?.take(MAX_SCRIPT_JSON + 1))
+            .ok()?;
+    if body.recording != recording || body.text.len() as u64 > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    speech_protocol::history_label(Some(&body.text), 220)
+}
+
+/// Only MP3s are indexed as playable recordings. Scripts are local metadata.
 pub fn recordings(folder: &Path) -> Vec<PathBuf> {
     let Ok(dir) = std::fs::read_dir(folder) else {
         return vec![];

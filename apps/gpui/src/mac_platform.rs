@@ -5,6 +5,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn reduce_motion() -> bool {
+    unsafe extern "C" {
+        fn siputar_reduce_motion() -> bool;
+    }
+    // SAFETY: called on the GPUI/AppKit main thread, read only.
+    unsafe { siputar_reduce_motion() }
+}
+
+pub fn motion_preference() -> Option<bool> {
+    // AppKit provides this preference on every supported version of macOS.
+    Some(reduce_motion())
+}
+
 pub fn app_data() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
