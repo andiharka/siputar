@@ -7,6 +7,15 @@ $app = Split-Path $PSScriptRoot -Parent
 $repo = (Resolve-Path "$app/../..").Path
 $stage = Join-Path $app 'target/candidate'
 $work = Join-Path $app 'target/msi'
+# Keep the portable download and installed app alongside the same upstream notices.
+$kitNotices = [ordered]@{
+    'LICENSE-GPUI-KIT.txt' = Join-Path $app 'LICENSE-GPUI-KIT'
+    'LICENSE-LUCIDE.txt' = Join-Path $app 'LICENSE-LUCIDE'
+    'LICENSE-TABLER.txt' = Join-Path $app 'LICENSE-TABLER'
+}
+foreach ($name in $kitNotices.Keys) {
+    if (!(Test-Path -LiteralPath $kitNotices[$name] -PathType Leaf)) { throw "Required notice not found: $name" }
+}
 New-Item -ItemType Directory -Force -Path $stage,$work | Out-Null
 if (Get-ChildItem -LiteralPath $stage -Force) {
     throw "Use an empty staging directory to prevent stale artifacts: $stage"
@@ -18,7 +27,9 @@ if (!(Test-Path -LiteralPath $candle) -or !(Test-Path -LiteralPath $light)) { th
 
 function Build-Msi([string]$Version,[string]$Target) {
     $obj = Join-Path $work "$Version.wixobj"
-    & $candle -nologo -arch x64 "-dVersion=$Version" "-dExecutable=$exe" "-dIconPath=$repo\src-tauri\icons\icon.ico" "-dLicensePath=$repo\LICENSE" "-dGpuiLicensePath=$app\LICENSE-GPUI" "-dReadMePath=$app\README.md" -out $obj "$PSScriptRoot\siputar.wxs"
+    & $candle -nologo -arch x64 "-dVersion=$Version" "-dExecutable=$exe" "-dIconPath=$repo\src-tauri\icons\icon.ico" "-dLicensePath=$repo\LICENSE" "-dGpuiLicensePath=$app\LICENSE-GPUI" "-dReadMePath=$app\README.md" `
+        "-dGpuiKitLicensePath=$($kitNotices['LICENSE-GPUI-KIT.txt'])" "-dLucideLicensePath=$($kitNotices['LICENSE-LUCIDE.txt'])" "-dTablerLicensePath=$($kitNotices['LICENSE-TABLER.txt'])" `
+        -out $obj "$PSScriptRoot\siputar.wxs"
     if ($LASTEXITCODE -ne 0) { throw "WiX compile failed ($LASTEXITCODE)" }
     & $light -nologo -spdb -out $Target $obj
     if ($LASTEXITCODE -ne 0) { throw "WiX link failed ($LASTEXITCODE)" }
@@ -56,10 +67,19 @@ if ($TestInstaller) {
     Invoke-Msi '/i' $msi 'upgrade'
     if ((Get-FileHash $installed).Hash -ne (Get-FileHash $exe).Hash) { throw 'Installed binary differs from the release build.' }
     if ((Get-ItemPropertyValue -Path 'HKCU:\Software\SIPUTAR\Native' -Name 'Version') -ne '0.8.9001') { throw 'Upgrade not applied.' }
+    foreach ($name in $kitNotices.Keys) {
+        $installedNotice = Join-Path $folder $name
+        if ((Get-FileHash -LiteralPath $installedNotice).Hash -ne (Get-FileHash -LiteralPath $kitNotices[$name]).Hash) {
+            throw "Installed notice does not match its source: $name"
+        }
+    }
     & $installed --smoke-test
     if ($LASTEXITCODE -ne 0) { throw 'Installed smoke check failed.' }
     Invoke-Msi '/x' $msi 'uninstall'
     if (Test-Path $installed) { throw 'Uninstall left the app binary behind.' }
+    foreach ($name in $kitNotices.Keys) {
+        if (Test-Path -LiteralPath (Join-Path $folder $name)) { throw "Uninstall left a packaged notice behind: $name" }
+    }
     foreach ($path in $profile,$legacy) {
         if ((Get-FileHash "$path\app-config.json").Hash -ne $before) { throw "Profile changed: $path" }
     }
@@ -67,9 +87,11 @@ if ($TestInstaller) {
 }
 Copy-Item -LiteralPath $exe -Destination "$stage\SIPUTAR.exe"
 Copy-Item -LiteralPath "$app\README.md","$repo\LICENSE","$app\LICENSE-GPUI" -Destination $stage
+foreach ($name in $kitNotices.Keys) {
+    Copy-Item -LiteralPath $kitNotices[$name] -Destination (Join-Path $stage $name)
+}
 if ($env:GITHUB_SHA) { $env:GITHUB_SHA | Set-Content -LiteralPath "$stage\commit.txt" }
 Get-ChildItem -LiteralPath $stage -File | Sort-Object Name | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
 } | Set-Content -LiteralPath "$work\SHA256SUMS.txt" -Encoding ascii
 Copy-Item -LiteralPath "$work\SHA256SUMS.txt" -Destination $stage
-

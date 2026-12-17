@@ -268,18 +268,6 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
-
-    pub fn set(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.content = value.to_owned().into();
-        self.selected_range = value.len()..value.len();
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        self.last_bounds = None;
-        self.is_selecting = false;
-
-        cx.notify();
-    }
 }
 
 impl EntityInputHandler for TextInput {
@@ -696,7 +684,7 @@ impl Focusable for TextInput {
 
 pub fn field(label: &str, value: &str, cx: &mut App) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
-        focus_handle: cx.focus_handle().tab_index(0),
+        focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
         content: value.to_owned().into(),
         placeholder: label.to_owned().into(),
         selected_range: value.len()..value.len(),

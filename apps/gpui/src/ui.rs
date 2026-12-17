@@ -1,10 +1,31 @@
-use crate::desktop::{Action as A, Model, Page, Panel, TrackOp, Tune, language, model};
+use crate::desktop::{
+    Action as A, Model, Page, Panel, ScheduleTimeEditor, TrackOp, Tune, language, model,
+};
 use crate::speech;
 use chrono::Local;
 use gpui::{
     App, Context, Div, FontWeight, KeyBinding, Stateful, Window, WindowAppearance, div, prelude::*,
-    px, relative, rgb,
+    px, relative, rgb, svg,
 };
+
+use gpui_kit::component::{
+    form::{Form, field, v_form},
+    time_field::TimeField,
+};
+pub struct Assets;
+impl gpui::AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        Ok((path == "icons/tabler-clock.svg")
+            .then(|| std::borrow::Cow::Borrowed(&include_bytes!("../assets/tabler-clock.svg")[..])))
+    }
+    fn list(&self, path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(if path == "icons" {
+            vec!["icons/tabler-clock.svg".into()]
+        } else {
+            vec![]
+        })
+    }
+}
 use siputar_desktop::{CHIMES, next_occurrence};
 gpui::actions!(
     siputar,
@@ -18,6 +39,9 @@ gpui::actions!(
     ]
 );
 pub fn bindings(cx: &mut App) {
+    // Initialize the Kit's native component state and TimeField key context
+    // without swapping out SIPUTAR's root, menus, or overlays.
+    gpui_kit::component::theme::init(cx);
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
@@ -32,6 +56,8 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("escape", ReturnToList, None),
         KeyBinding::new("ctrl-.", StopPlayback, None),
     ]);
+    // Prioritize the TimeField segment bindings over the global Tab fallback.
+    gpui_kit::base::init(cx);
 }
 struct Ink {
     bg: u32,
@@ -92,6 +118,7 @@ fn stamp(ms: u64) -> String {
 struct Ui<'a, 'b> {
     m: &'a Model,
     cx: &'a Context<'b, Panel>,
+    schedule_time: Option<&'a ScheduleTimeEditor>,
     ink: Ink,
 }
 impl Ui<'_, '_> {
@@ -495,6 +522,48 @@ impl Ui<'_, '_> {
             }
         )))
     }
+    fn timing_form(&self) -> Form {
+        let mut time = stack().gap_1();
+        let mut label = self.t("Waktu setempat (24 jam)", "Local time (24-hour)");
+        if let Some(editor) = self.schedule_time {
+            if editor.shows_seconds {
+                label = self.t("Waktu setempat (dengan detik)", "Local time (with seconds)");
+            }
+            time = time
+                .child(
+                    line()
+                        .id("schedule-time-control")
+                        .role(gpui::Role::Group)
+                        .aria_label(label)
+                        .child(
+                            svg()
+                                .path("icons/tabler-clock.svg")
+                                .size(px(17.))
+                                .flex_none()
+                                .text_color(rgb(self.ink.muted)),
+                        )
+                        .child(TimeField::new(&editor.field).w(px(if editor.shows_seconds {
+                            136.
+                        } else {
+                            102.
+                        }))),
+                )
+                .child(self.note(self.t(
+                    "Ketik angka, atau gunakan tombol panah.",
+                    "Type digits or use the arrow keys.",
+                )));
+        } else {
+            time = time.child(self.note(&self.m.draft.time));
+        }
+        v_form()
+            .columns(2)
+            .child(
+                field()
+                    .label(self.t("Nama jadwal (opsional)", "Schedule name (optional)"))
+                    .child(self.m.name.clone()),
+            )
+            .child(field().label(label).child(time))
+    }
     fn editor(&self) -> Div {
         let d = &self.m.draft;
         let mut days = line();
@@ -598,44 +667,7 @@ impl Ui<'_, '_> {
                     .child(
                         self.title(self.t("1. Waktu dan pengulangan", "1. Timing and recurrence")),
                     )
-                    .child(
-                        line()
-                            .items_start()
-                            .child(
-                                flex()
-                                    .child(self.note(
-                                        self.t(
-                                            "Nama jadwal (opsional)",
-                                            "Schedule name (optional)",
-                                        ),
-                                    ))
-                                    .child(self.m.name.clone()),
-                            )
-                            .child(
-                                stack()
-                                    .gap_1()
-                                    .child(self.note(
-                                        self.t("Waktu setempat (24 jam)", "Local time (24-hour)"),
-                                    ))
-                                    .child(
-                                        line()
-                                            .child(div().w(px(110.)).child(self.m.time.clone()))
-                                            .child(
-                                                self.button("−1", A::When(-60), false).aria_label(
-                                                    self.t(
-                                                        "Kurangi satu menit",
-                                                        "Subtract one minute",
-                                                    ),
-                                                ),
-                                            )
-                                            .child(
-                                                self.button("+1", A::When(60), false).aria_label(
-                                                    self.t("Tambah satu menit", "Add one minute"),
-                                                ),
-                                            ),
-                                    ),
-                            ),
-                    )
+                    .child(self.timing_form())
                     .child(
                         stack()
                             .gap_1()
@@ -1197,6 +1229,7 @@ impl Render for Panel {
         let ui = Ui {
             m,
             cx,
+            schedule_time: self.schedule_time.as_ref(),
             ink: Ink::new(dark),
         };
         let mut base = div()

@@ -5,8 +5,15 @@ use crate::{
     speech,
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::{App, Context, Entity, FocusHandle, WindowHandle};
-use siputar_desktop::{CHIMES, Config, Profile, Queue, Schedule, import_legacy, time_adjust};
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, Subscription, Window, WindowAppearance,
+    WindowHandle,
+};
+use gpui_kit::component::{
+    Theme, ThemeMode,
+    time_field::{HourCycle, TimeFieldEvent, TimeFieldState, TimePrecision},
+};
+use siputar_desktop::{CHIMES, Config, Profile, Queue, Schedule, import_legacy};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +51,6 @@ pub enum Action {
     Enabled(usize),
     Play(usize),
     PauseClock,
-    When(i64),
     Day(u8),
     Week,
     Daily,
@@ -101,6 +107,119 @@ pub struct Panel {
     pub model: Entity<Model>,
     pub mini: bool,
     pub focus: FocusHandle,
+    pub schedule_time: Option<ScheduleTimeEditor>,
+}
+pub struct ScheduleTimeEditor {
+    pub field: Entity<TimeFieldState>,
+    pub shows_seconds: bool,
+    revision: u64,
+    _change: Subscription,
+}
+impl Panel {
+    pub fn new(
+        model: Entity<Model>,
+        mini: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut panel = Self {
+            model: model.clone(),
+            mini,
+            focus,
+            schedule_time: None,
+        };
+        if mini {
+            cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        } else {
+            panel.sync_schedule_editor(window, cx);
+            cx.observe_in(&model, window, |panel, _, w, cx| {
+                panel.sync_schedule_editor(w, cx);
+                cx.notify();
+            })
+            .detach();
+            cx.observe_window_appearance(window, |panel, w, cx| {
+                panel.sync_time_theme(w, cx);
+                cx.notify();
+            })
+            .detach();
+        }
+        panel
+    }
+    fn sync_time_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = match self.model.read(cx).config.settings.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        if Theme::global(cx).mode.is_dark() != dark {
+            Theme::change(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Some(window),
+                cx,
+            );
+        }
+    }
+    fn sync_schedule_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        if model.page != Page::Edit {
+            self.schedule_time = None;
+            return;
+        }
+        let revision = model.draft_revision;
+        if self
+            .schedule_time
+            .as_ref()
+            .is_some_and(|editor| editor.revision == revision)
+        {
+            self.sync_time_theme(window, cx);
+            return;
+        }
+        // Ordinary drafts have minute precision. Preserve explicit seconds in
+        // older schedules rather than shifting their trigger during an edit.
+        let value = model
+            .draft
+            .time
+            .parse::<jiff::civil::Time>()
+            .unwrap_or_else(|_| jiff::civil::Time::new(8, 0, 0, 0).expect("08:00 is valid"));
+        let shows_seconds = value.second() != 0;
+        let field = cx.new(|cx| {
+            let mut state = TimeFieldState::new(window, cx)
+                .hour_cycle(HourCycle::H23)
+                .precision(if shows_seconds {
+                    TimePrecision::Second
+                } else {
+                    TimePrecision::Minute
+                });
+            state.set_time(value, window, cx);
+            state
+        });
+        let change = cx.subscribe_in(&field, window, move |panel, _, event, _, cx| {
+            let TimeFieldEvent::Change(value) = *event;
+            panel.model.update(cx, |m, cx| {
+                // Ignore a delayed event from a prior draft or window.
+                if m.page == Page::Edit && m.draft_revision == revision {
+                    m.draft.time = value.strftime("%H:%M:%S").to_string();
+                    cx.notify();
+                }
+            });
+        });
+        self.schedule_time = Some(ScheduleTimeEditor {
+            field,
+            shows_seconds,
+            revision,
+            _change: change,
+        });
+        self.sync_time_theme(window, cx);
+    }
 }
 pub struct Model {
     pub profile: Profile,
@@ -109,7 +228,7 @@ pub struct Model {
     pub page: Page,
     pub draft: Schedule,
     pub name: Entity<TextInput>,
-    pub time: Entity<TextInput>,
+    draft_revision: u64,
     pub now: Option<Queue>,
     pub paused: bool,
     pub progress: (u64, Option<u64>),
@@ -143,7 +262,7 @@ impl Model {
             page: Page::Schedules,
             draft: Schedule::default(),
             name: input::field("Nama jadwal / Schedule name", "", cx),
-            time: input::field("HH:MM:SS", "08:00:00", cx),
+            draft_revision: 0,
             phrase: input::field("Teks pengumuman / Announcement text", "", cx),
             now: None,
             paused: false,
@@ -226,17 +345,13 @@ impl Model {
             plan.name.as_deref().unwrap_or_default(),
             cx,
         );
-        self.time = input::field("HH:MM:SS", &plan.time, cx);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.draft = plan;
         self.page = Page::Edit;
     }
     fn edit_plan(&self, cx: &App) -> Schedule {
         let mut s = self.draft.clone();
         s.name = Some(self.name.read(cx).text().trim().to_owned());
-        s.time = self.time.read(cx).text().trim().to_owned();
-        if s.time.len() == 5 {
-            s.time.push_str(":00");
-        }
         s
     }
     fn play(&mut self, s: Schedule) -> Result<()> {
@@ -426,12 +541,6 @@ impl Model {
                 c.paused = !c.paused;
                 Ok(())
             })?,
-            When(seconds) => {
-                let s = self.edit_plan(cx);
-                s.at()?;
-                let t = time_adjust(&s.time, seconds);
-                self.time.update(cx, |field, cx| field.set(&t, cx));
-            }
             Day(day) => {
                 let days = &mut self.draft.active_days;
                 if days.contains(&day) {
