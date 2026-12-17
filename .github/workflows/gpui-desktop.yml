@@ -4,7 +4,7 @@ name: SIPUTAR Native Windows candidate
 # the production channel. Manual dispatch requires the workflow on default.
 on:
   push:
-    branches: [codex/gpui-experiment, codex/gpui-production, 'codex/gpui-production-*']
+    branches: [codex/gpui-experiment, codex/gpui-production, codex/gpui-kit-experiment, 'codex/gpui-production-*']
     paths:
       - 'apps/gpui/**'
       - 'prototypes/gpui/vendor/gpui-pre-windows/**'

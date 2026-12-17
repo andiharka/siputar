@@ -5,6 +5,7 @@ use gpui::{
     App, Context, Div, FontWeight, KeyBinding, Stateful, Window, WindowAppearance, div, prelude::*,
     px, relative, rgb,
 };
+use gpui_kit::component::form::{Form, field, v_form};
 use siputar_desktop::{CHIMES, next_occurrence};
 gpui::actions!(
     siputar,
@@ -495,6 +496,34 @@ impl Ui<'_, '_> {
             }
         )))
     }
+    // Kit owns label/control geometry. SIPUTAR's existing input entities,
+    // actions, validation, keybindings and focus remain unchanged.
+    fn timing_form(&self) -> Form {
+        v_form()
+            .columns(2)
+            .child(
+                field()
+                    .label(self.t("Nama jadwal (opsional)", "Schedule name (optional)"))
+                    .child(self.m.name.clone()),
+            )
+            .child(
+                field()
+                    .label(self.t("Waktu setempat (24 jam)", "Local time (24-hour)"))
+                    .child(
+                        line()
+                            .child(div().w(px(110.)).child(self.m.time.clone()))
+                            .child(
+                                self.button("−1", A::When(-60), false).aria_label(
+                                    self.t("Kurangi satu menit", "Subtract one minute"),
+                                ),
+                            )
+                            .child(
+                                self.button("+1", A::When(60), false)
+                                    .aria_label(self.t("Tambah satu menit", "Add one minute")),
+                            ),
+                    ),
+            )
+    }
     fn editor(&self) -> Div {
         let d = &self.m.draft;
         let mut days = line();
@@ -598,44 +627,7 @@ impl Ui<'_, '_> {
                     .child(
                         self.title(self.t("1. Waktu dan pengulangan", "1. Timing and recurrence")),
                     )
-                    .child(
-                        line()
-                            .items_start()
-                            .child(
-                                flex()
-                                    .child(self.note(
-                                        self.t(
-                                            "Nama jadwal (opsional)",
-                                            "Schedule name (optional)",
-                                        ),
-                                    ))
-                                    .child(self.m.name.clone()),
-                            )
-                            .child(
-                                stack()
-                                    .gap_1()
-                                    .child(self.note(
-                                        self.t("Waktu setempat (24 jam)", "Local time (24-hour)"),
-                                    ))
-                                    .child(
-                                        line()
-                                            .child(div().w(px(110.)).child(self.m.time.clone()))
-                                            .child(
-                                                self.button("−1", A::When(-60), false).aria_label(
-                                                    self.t(
-                                                        "Kurangi satu menit",
-                                                        "Subtract one minute",
-                                                    ),
-                                                ),
-                                            )
-                                            .child(
-                                                self.button("+1", A::When(60), false).aria_label(
-                                                    self.t("Tambah satu menit", "Add one minute"),
-                                                ),
-                                            ),
-                                    ),
-                            ),
-                    )
+                    .child(self.timing_form())
                     .child(
                         stack()
                             .gap_1()
