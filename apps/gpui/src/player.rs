@@ -1,6 +1,7 @@
 //! Only the worker thread owns audio sinks, codecs, and the physical device.
 //! A separate clock keeps ticking while a native picker or modal dialog is open.
 #![cfg_attr(all(not(any(windows, target_os = "macos")), test), allow(dead_code))]
+use crate::audio_seek::{self, SeekOutcome};
 #[cfg(target_os = "macos")]
 use crate::mac_video::Video;
 #[cfg(not(target_os = "macos"))]
@@ -135,18 +136,27 @@ enum Media {
     Sound {
         sink: Sink,
         _device: OutputStream,
-        duration: Option<u64>,
+        duration: Option<Duration>,
     },
     #[cfg(any(windows, target_os = "macos"))]
     Film(Video),
     Test {
         source: rodio::mixer::MixerSource,
         paused: bool,
+        duration: Option<Duration>,
     },
 }
-fn append(sink: &Sink, t: &Track) -> Result<Option<u64>> {
+fn embedded_decoder(bytes: &'static [u8]) -> Result<Decoder<Cursor<&'static [u8]>>> {
+    // Rodio does not infer a Cursor's size: without it Symphonia treats the
+    // bundled MP3 as a forward-only stream. Match the file decoder's setup.
+    Ok(Decoder::builder()
+        .with_data(Cursor::new(bytes))
+        .with_byte_len(bytes.len() as u64)
+        .build()?)
+}
+fn append(sink: &Sink, t: &Track) -> Result<Option<Duration>> {
     let duration = if let Some(bytes) = chime(&t.path) {
-        let decoder = Decoder::try_from(Cursor::new(bytes))?;
+        let decoder = embedded_decoder(bytes)?;
         let duration = decoder.total_duration();
         sink.append(decoder);
         duration
@@ -158,7 +168,7 @@ fn append(sink: &Sink, t: &Track) -> Result<Option<u64>> {
         sink.append(decoder);
         duration
     };
-    Ok(duration.map(|v| v.as_millis() as u64))
+    Ok(duration)
 }
 impl Media {
     fn open(track: &Track, offline: bool, epoch: u64, generation: &AtomicU64) -> Result<Self> {
@@ -171,11 +181,12 @@ impl Media {
             let (mixer, source) = rodio::mixer::mixer(2, 44100);
             let sink = Sink::connect_new(&mixer);
             sink.set_volume(track.volume);
-            append(&sink, track)?;
+            let duration = append(&sink, track)?;
             sink.detach();
             return Ok(Self::Test {
                 source,
                 paused: false,
+                duration,
             });
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -207,7 +218,7 @@ impl Media {
     fn poll(&mut self, tx: &async_channel::Sender<Notice>) -> Result<bool> {
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let Self::Test { source, paused } = self;
+            let Self::Test { source, paused, .. } = self;
             if *paused {
                 Ok(false)
             } else {
@@ -218,12 +229,14 @@ impl Media {
         {
             let (position, total, done) = match self {
                 #[cfg(any(windows, target_os = "macos"))]
-                Self::Sound { sink, duration, .. } => {
-                    (sink.get_pos().as_millis() as u64, *duration, sink.empty())
-                }
+                Self::Sound { sink, duration, .. } => (
+                    sink.get_pos().as_millis() as u64,
+                    duration.map(|v| v.as_millis() as u64),
+                    sink.empty(),
+                ),
                 #[cfg(any(windows, target_os = "macos"))]
                 Self::Film(video) => video.poll()?,
-                Self::Test { source, paused } => {
+                Self::Test { source, paused, .. } => {
                     return if *paused {
                         Ok(false)
                     } else {
@@ -273,36 +286,45 @@ impl Media {
         }
         Ok(())
     }
-    fn seek(&self, delta: i32, paused: bool) -> Result<()> {
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = (delta, paused);
-        #[cfg(any(windows, target_os = "macos"))]
-        let bounded = |p: u64, total: Option<u64>| {
-            p.saturating_add_signed(delta as i64 * 1000)
-                .min(total.unwrap_or(u64::MAX).saturating_sub(1))
-        };
+    fn seek(
+        &self,
+        _track: &Track,
+        delta: i32,
+        _paused: bool,
+        preview_end: Option<Duration>,
+    ) -> Result<SeekOutcome> {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
-            Self::Sound { sink, duration, .. } => sink
-                .try_seek(Duration::from_millis(bounded(
-                    sink.get_pos().as_millis() as u64,
-                    *duration,
-                )))
-                .map_err(|e| anyhow::anyhow!("Seek: {e}"))?,
+            Self::Sound { sink, duration, .. } => audio_seek::seek(
+                _track,
+                preview_end.or(*duration),
+                preview_end.unwrap_or_else(|| sink.get_pos()),
+                delta,
+                |target| sink.try_seek(target),
+            ),
             #[cfg(target_os = "macos")]
-            Self::Film(video) => video.seek(delta, paused)?,
+            Self::Film(video) => {
+                video.seek(delta, _paused)?;
+                Ok(SeekOutcome::Within)
+            }
             #[cfg(windows)]
             Self::Film(video) => {
-                let pos = bounded(video.position()?, Some(video.length));
+                let pos = audio_seek::target(Duration::from_millis(video.position()?), delta)
+                    .min(Duration::from_millis(video.length.saturating_sub(1)))
+                    .as_millis();
                 mci(&format!("seek siputar_video to {pos}"))?;
                 mci("play siputar_video")?;
-                if paused {
+                if _paused {
                     mci("pause siputar_video")?;
                 }
+                Ok(SeekOutcome::Within)
             }
-            Self::Test { .. } => {}
+            Self::Test { duration, .. } => {
+                let target = audio_seek::target(preview_end.unwrap_or_default(), delta);
+                let end = audio_seek::known_end(preview_end.or(*duration), target, delta);
+                Ok(end.map_or(SeekOutcome::Within, SeekOutcome::End))
+            }
         }
-        Ok(())
     }
 }
 
@@ -417,6 +439,9 @@ fn worker(
     let mut paused = false;
     let mut epoch = 0;
     let mut polled = Instant::now();
+    // A positive seek at the end while paused must not start another item.
+    // Keep the paused position reversible, then complete on Resume.
+    let mut preview_end = None;
     loop {
         let wait = if queue.is_none() {
             Duration::from_secs(2)
@@ -426,6 +451,7 @@ fn worker(
             Duration::from_millis(80)
         };
         let mut reason = EndReason::Drained;
+        let mut completed_by_seek = false;
         match rx.recv_timeout(wait) {
             Ok((id, command)) => {
                 if id != generation.load(Ordering::SeqCst) {
@@ -439,6 +465,7 @@ fn worker(
                         media = None;
                         queue = Queue::new(s);
                         paused = false;
+                        preview_end = None;
                     }
                     Command::Scheduled(s) => {
                         if id != epoch {
@@ -451,6 +478,7 @@ fn worker(
                         media = None;
                         queue = Queue::new(s);
                         paused = false;
+                        preview_end = None;
                     }
                     Command::Stop => {
                         epoch = id;
@@ -458,6 +486,7 @@ fn worker(
                         media = None;
                         queue = None;
                         paused = false;
+                        preview_end = None;
                         tell(Notice::Ended {
                             epoch,
                             reason: EndReason::Stopped,
@@ -469,10 +498,14 @@ fn worker(
                             media = None;
                             queue = Queue::new(q.schedule);
                             paused = false;
+                            preview_end = None;
                         }
                     }
                     Command::Pause => {
-                        if let Some(audio) = media.as_mut() {
+                        if preview_end.take().is_some() {
+                            // Do not briefly unpause the old item before advancing.
+                            completed_by_seek = true;
+                        } else if let Some(audio) = media.as_mut() {
                             match audio.pause(!paused) {
                                 Ok(()) => {
                                     paused = !paused;
@@ -483,16 +516,28 @@ fn worker(
                         }
                     }
                     Command::Seek(delta) => {
-                        if let Some(audio) = media.as_ref()
-                            && let Err(e) = audio.seek(delta, paused)
-                        {
-                            tell(Notice::Error(format!("{e:#}")));
+                        if let (Some(audio), Some(q)) = (media.as_ref(), queue.as_ref()) {
+                            let outcome = audio.seek(q.track(), delta, paused, preview_end);
+                            if id != generation.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            match outcome {
+                                Ok(SeekOutcome::Within) => preview_end = None,
+                                Ok(SeekOutcome::End(end)) if paused => {
+                                    preview_end = Some(end);
+                                    let ms = end.as_millis() as u64;
+                                    tell(Notice::Position(ms, Some(ms)));
+                                }
+                                Ok(SeekOutcome::End(_)) => completed_by_seek = true,
+                                Err(e) => tell(Notice::Error(format!("{e:#}"))),
+                            }
                         }
                     }
                     Command::Next => {
                         if let Some(q) = queue.as_mut() {
                             media = None;
                             paused = false;
+                            preview_end = None;
                             q.iteration = q.track().loop_count.max(1);
                             if !q.advance(true) {
                                 queue = None;
@@ -507,20 +552,29 @@ fn worker(
         if epoch != generation.load(Ordering::SeqCst) {
             continue;
         }
-        if let Some(active) = &mut media {
+        if preview_end.is_some() {
+            continue;
+        }
+        let completed = if completed_by_seek {
+            Some(true)
+        } else if let Some(active) = &mut media {
             if polled.elapsed() < Duration::from_millis(160) {
                 continue;
             }
             polled = Instant::now();
-            let ok = match active.poll(&tx) {
+            match active.poll(&tx) {
                 Ok(false) => continue,
-                Ok(true) => true,
+                Ok(true) => Some(true),
                 Err(e) => {
                     tell(Notice::Error(format!("{e:#}")));
                     reason = EndReason::Failed;
-                    false
+                    Some(false)
                 }
-            };
+            }
+        } else {
+            None
+        };
+        if let Some(ok) = completed {
             media = None;
             paused = false;
             if let Some(q) = queue.as_mut()
@@ -594,7 +648,7 @@ mod tests {
     #[test]
     fn every_embedded_file_decodes_and_chime_has_signal() {
         for (name, data) in CHIMES {
-            let decoder = Decoder::try_from(Cursor::new(*data)).unwrap();
+            let decoder = embedded_decoder(data).unwrap();
             assert!(decoder.take(1000).count() > 0, "{name}");
         }
         let (tx, rx) = async_channel::unbounded();
@@ -602,6 +656,40 @@ mod tests {
         assert!(m.poll(&tx).unwrap());
         assert!(matches!(receive(&rx),Notice::Decoded(n) if n>128));
     }
+    #[test]
+    fn bundled_chime_cursor_can_rewind_after_decoding() {
+        for (name, bytes) in CHIMES {
+            let mut decoder = embedded_decoder(bytes).unwrap();
+            assert!(decoder.total_duration().is_some(), "{name}");
+            let expected = decoder.by_ref().take(256).collect::<Vec<_>>();
+            let span = (decoder.sample_rate() * u32::from(decoder.channels()) / 2) as usize;
+            assert!(decoder.by_ref().take(span).count() >= span, "{name}");
+            decoder
+                .try_seek(Duration::ZERO)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                decoder.by_ref().take(256).collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_dispatches_to_the_local_wav_decoder_without_hiding_errors() {
+        let (_dir, track) = short_wav();
+        let mut decoder = Decoder::try_from(File::open(&track.path).unwrap()).unwrap();
+        let total = decoder.total_duration();
+        let _ = decoder.by_ref().take(2000).count();
+        let result = audio_seek::seek(&track, total, Duration::from_millis(250), -5, |target| {
+            assert_eq!(target, Duration::ZERO);
+            decoder.try_seek(target)
+        })
+        .unwrap();
+        assert_eq!(result, SeekOutcome::Within);
+        assert_eq!(decoder.count(), 4000);
+    }
+
     #[test]
     fn muted_stream_does_not_falsely_pass_smoke() {
         let mut t = plan().media[0].clone();
@@ -725,5 +813,111 @@ mod tests {
             }
         ));
         assert!(notices.is_empty());
+    }
+    fn short_wav() -> (tempfile::TempDir, Track) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.wav");
+        let sample_count = 4000u32; // 500 ms at 8 kHz.
+        let data_len = sample_count * 2;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data_len).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(data_len.to_le_bytes());
+        for i in 0..sample_count {
+            let amplitude = if i % 20 < 10 { 600i16 } else { -600i16 };
+            wav.extend(amplitude.to_le_bytes());
+        }
+        std::fs::write(&path, wav).unwrap();
+        (dir, Track::new(path.to_str().unwrap()))
+    }
+
+    #[test]
+    fn forward_seek_finishes_last_wav_without_error() {
+        let (_dir, track) = short_wav();
+        let (tx, rx) = async_channel::unbounded();
+        let p = Player::new(Config::default(), tx, true).unwrap();
+        p.send(Command::Play(Schedule {
+            media: vec![track],
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(matches!(receive(&rx), Notice::Playing(_)));
+        p.send(Command::Seek(5)).unwrap();
+        assert!(matches!(
+            receive(&rx),
+            Notice::Ended {
+                reason: EndReason::Drained,
+                ..
+            }
+        ));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn forward_seek_at_paused_end_respects_repeats_and_queued_schedule() {
+        let (_dir, mut track) = short_wav();
+        track.loop_count = 2;
+        let later = plan();
+        let (commands, rx) = mpsc::channel();
+        let (tx, notices) = async_channel::unbounded();
+        let runner = std::thread::spawn(move || worker(rx, tx, Arc::new(AtomicU64::new(1)), true));
+        let first = Schedule {
+            media: vec![track.clone(), Track::new(&track.path)],
+            ..Default::default()
+        };
+        commands.send((1, Command::Play(first))).unwrap();
+        assert!(matches!(receive(&notices), Notice::Playing(q) if q.iteration==1 && q.index==0));
+        commands
+            .send((1, Command::Scheduled(later.clone())))
+            .unwrap();
+        commands.send((1, Command::Pause)).unwrap();
+        assert!(matches!(receive(&notices), Notice::Paused(true)));
+        commands.send((1, Command::Seek(5))).unwrap();
+        assert!(matches!(
+            receive(&notices),
+            Notice::Position(500, Some(500))
+        ));
+        std::thread::sleep(Duration::from_millis(190));
+        assert!(notices.is_empty(), "a paused end advanced or unpaused");
+
+        commands.send((1, Command::Seek(-5))).unwrap();
+        commands.send((1, Command::Pause)).unwrap();
+        assert!(
+            matches!(receive(&notices), Notice::Paused(false)),
+            "-5 must undo the pending end"
+        );
+        commands.send((1, Command::Pause)).unwrap();
+        assert!(matches!(receive(&notices), Notice::Paused(true)));
+        commands.send((1, Command::Seek(5))).unwrap();
+        assert!(matches!(
+            receive(&notices),
+            Notice::Position(500, Some(500))
+        ));
+        commands.send((1, Command::Pause)).unwrap();
+        assert!(matches!(receive(&notices), Notice::Playing(q) if q.iteration==2 && q.index==0));
+        commands.send((1, Command::Seek(5))).unwrap();
+        assert!(matches!(receive(&notices), Notice::Playing(q) if q.iteration==1 && q.index==1));
+        commands.send((1, Command::Seek(5))).unwrap();
+        assert!(matches!(receive(&notices), Notice::Playing(q) if q.schedule.id==later.id));
+        assert!(matches!(receive(&notices), Notice::Decoded(_)));
+        assert!(matches!(
+            receive(&notices),
+            Notice::Ended {
+                reason: EndReason::Drained,
+                ..
+            }
+        ));
+        assert!(notices.is_empty());
+        commands.send((1, Command::Shutdown)).unwrap();
+        runner.join().unwrap();
     }
 }

@@ -90,7 +90,9 @@ pub fn start() -> Result<()> {
             profile.recover()?
         }
     };
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_platform::application()
+        .with_assets(ui::Assets)
+        .with_quit_mode(QuitMode::Explicit);
     #[cfg(target_os = "macos")]
     app.on_reopen(move |cx| {
         if !mode.testing() && cx.has_global::<Desktop>() {
@@ -231,7 +233,7 @@ fn launch(profile: Profile, config: Config, mode: Mode, cx: &mut App) -> Result<
                 let when = (Local::now() + chrono::Duration::seconds(3))
                     .format("%H:%M:%S")
                     .to_string();
-                m.time.update(cx, |field, cx| field.set(&when, cx));
+                m.draft.time = when.clone();
                 m.act(Action::Save, cx);
                 let persisted = m.profile.load()?;
                 ensure!(
@@ -585,14 +587,7 @@ fn open(mini: bool, focus: bool, show: bool, cx: &mut App) -> Result<WindowHandl
             is_minimizable: !(cfg!(target_os = "macos") && mini),
             ..Default::default()
         },
-        move |window, cx| {
-            cx.new(|cx| {
-                cx.observe(&model, |_, _, cx| cx.notify()).detach();
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                Panel { model, mini, focus }
-            })
-        },
+        move |window, cx| cx.new(|cx| Panel::new(model, mini, window, cx)),
     )?;
     if mini {
         #[cfg(windows)]

@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "macos", test))]
+mod audio_seek;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
 #[cfg(any(windows, target_os = "macos"))]
@@ -13,6 +15,8 @@ mod platform;
 mod platform;
 #[cfg(any(windows, target_os = "macos", test))]
 mod player;
+#[cfg(any(windows, target_os = "macos", test))]
+mod schedule_workspace;
 #[cfg(any(windows, target_os = "macos"))]
 mod speech;
 #[cfg(any(windows, target_os = "macos"))]

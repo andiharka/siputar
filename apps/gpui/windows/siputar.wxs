@@ -22,6 +22,13 @@
                              Value="[ProductVersion]" Type="string" KeyPath="yes"/>
               <RemoveFolder Id="CleanNativeDir" Directory="INSTALLFOLDER" On="uninstall"/>
             </Component>
+            <Component Id="KitNotices" Guid="93020424-25AB-5A45-8FF3-C1E1D0241763" Win64="yes">
+              <File Id="GpuiKitLicense" Name="LICENSE-GPUI-KIT.txt" Source="$(var.GpuiKitLicensePath)"/>
+              <File Id="LucideLicense" Name="LICENSE-LUCIDE.txt" Source="$(var.LucideLicensePath)"/>
+              <File Id="TablerLicense" Name="LICENSE-TABLER.txt" Source="$(var.TablerLicensePath)"/>
+              <RegistryValue Root="HKCU" Key="Software\SIPUTAR\Native" Name="KitNotices"
+                             Value="1" Type="integer" KeyPath="yes"/>
+            </Component>
           </Directory>
       </Directory>
       <Directory Id="System64Folder"/>
@@ -34,6 +41,7 @@
     </Directory>
     <Feature Id="Player" Title="SIPUTAR Native" Level="1">
       <ComponentRef Id="NativeApp"/>
+      <ComponentRef Id="KitNotices"/>
       <ComponentRef Id="Menu"/>
     </Feature>
     <!-- Only remove the native startup entry on a deliberate uninstall. -->
@@ -44,4 +52,3 @@
     </InstallExecuteSequence>
   </Product>
 </Wix>
-

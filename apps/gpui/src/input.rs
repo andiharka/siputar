@@ -8,10 +8,11 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
+    point, prelude::*, px, relative, size,
 };
 
+use gpui_kit::component::Theme;
 use unicode_segmentation::*;
 
 actions!(
@@ -268,18 +269,6 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
-
-    pub fn set(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.content = value.to_owned().into();
-        self.selected_range = value.len()..value.len();
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        self.last_bounds = None;
-        self.is_selecting = false;
-
-        cx.notify();
-    }
 }
 
 impl EntityInputHandler for TextInput {
@@ -507,9 +496,10 @@ impl Element for TextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
+        let theme = Theme::global(cx);
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0.58, 0.2, 0.38, 1.))
+            (input.placeholder.clone(), theme.muted_foreground)
         } else {
             (content, style.color)
         };
@@ -566,7 +556,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    theme.caret,
                 )),
             )
         } else {
@@ -582,7 +572,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3311ff30),
+                    theme.ring.opacity(0.24),
                 )),
                 None,
             )
@@ -642,6 +632,8 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        let ring = theme.ring;
         div()
             .flex()
             .id("field")
@@ -672,10 +664,10 @@ impl Render for TextInput {
             .border_2()
             .rounded_md()
             .overflow_hidden()
-            .border_color(rgb(0xb5c9d3))
-            .focus(|s| s.border_color(rgb(0x087a70)))
-            .text_color(rgb(0x122d39))
-            .bg(rgb(0xfafcfd))
+            .border_color(theme.input)
+            .focus(move |s| s.border_color(ring))
+            .text_color(theme.foreground)
+            .bg(theme.input_background())
             .line_height(px(30.))
             .text_size(px(15.))
             .child(
@@ -696,7 +688,7 @@ impl Focusable for TextInput {
 
 pub fn field(label: &str, value: &str, cx: &mut App) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
-        focus_handle: cx.focus_handle().tab_index(0),
+        focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
         content: value.to_owned().into(),
         placeholder: label.to_owned().into(),
         selected_range: value.len()..value.len(),
