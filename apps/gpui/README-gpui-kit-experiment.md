@@ -65,3 +65,65 @@ packages include GPUI Kit's Apache-2.0 text, the Lucide ISC / Feather MIT
 notice supplied by the Kit's asset crate, and the MIT notice for the Tabler
 clock. The existing SIPUTAR and GPUI editor notices remain included. The
 Windows installation rehearsal compares the new notices to their sources.
+
+## Shared desktop workspace revamp
+
+At 940 logical pixels and wider, Schedules opens a persistent list and an
+independently scrolling detail pane. Selecting a row inspects its saved timing,
+repeat settings and media order. Edit opens the existing draft in that pane.
+Save/Cancel before selecting another schedule; this prevents a list click from
+discarding an edit. Narrower windows use the existing one-pane list/editor.
+The new main playback bar exposes pause, seek, restart, skip and stop, without
+changing mini-player, tray or window behavior. No user profile format changed.
+
+This follows GPUI Kit 0.11's guidance for restrained, consistent desktop
+controls and directly applies its button states to common commands,
+day/reminder toggles and inactive actions. Preserve the app's time control,
+native text entry and file chooser. Kit controls and native text entry share
+SIPUTAR's teal/light/dark palette. The Tailwind/browser templates and scripts
+from Taste Skill are not part of the app. The existing bundled Tabler clock
+stays in the timing field.
+
+### Native acceptance pass
+
+- Resize past the split threshold and back on macOS and Windows. Use both
+  languages and both color schemes. Check long Unicode names, long media paths,
+  empty profiles, disabled schedules and independent list/detail scrolling.
+- Use Tab/Shift+Tab and Enter/Space for the list, editor controls and playlist.
+  Change days and reminders, type a 24-hour time, and re-open a saved schedule
+  with seconds. Try Escape/Cancel, then save with Command+S or Ctrl+S.
+- Edit, reorder, preview, and replace tracks. Closing a picker without choosing
+  a file must leave the draft intact. Select a different saved row after saving.
+- Confirm Play now works even when scheduling is paused or the selected schedule
+  is disabled. Verify playback pause, next and stop, a missing-media error, and
+  queue completion. Verify these do not change the mini-player/tray lifecycle.
+
+### Forward seek near the end
+
++5 s completes the current audio iteration if it reaches the end. The normal
+repeat/playlist rules determine what plays next. While paused, +5 s can park
+at the end without starting another track; Resume advances and −5 s lets you
+back up first. Unverified decoder errors still appear as playback feedback. Bundled chimes use
+their known byte length for both backward and forward seeks.
+
+## Native design review
+
+Use the schedule screen as a timetable and run sheet, not as a collection of
+cards. The first column aligns times; the selected details show the next event
+above an ordered playlist with volume and repeat columns. In the editor, the
+same pane uses rules to separate timing and media. The main playback bar uses
+locally bundled Tabler outline symbols with localized command names and hover
+hints. The existing MIT notice covers the icons from Tabler v3.40.0.
+
+The visual references were Taste Skill’s consistent edges and direct copy,
+Apple’s sidebar and toolbar guidance, and the pinned GPUI Kit 0.11 design
+guide. This change runs no web design scripts, templates, effects, or icon
+downloads at runtime. This branch does not change the seek commands, playback
+worker, profile format, or platform window implementation.
+
+For rendered review, use a throwaway profile with three real-looking entries
+(e.g. a weekday opening chime, a disabled midday notice, and a two-track
+announcement with a 24-hour time including seconds). Compare the app window
+at 1024×684 and just below the split breakpoint in light and dark. Check the
+playback bar with a queued track and a paused track, and verify hover and
+accessible names for the 5-second controls, restart, skip and stop.

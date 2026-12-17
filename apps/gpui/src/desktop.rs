@@ -9,10 +9,7 @@ use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Subscription, Window, WindowAppearance,
     WindowHandle,
 };
-use gpui_kit::component::{
-    Theme, ThemeMode,
-    time_field::{HourCycle, TimeFieldEvent, TimeFieldState, TimePrecision},
-};
+use gpui_kit::component::time_field::{HourCycle, TimeFieldEvent, TimeFieldState, TimePrecision};
 use siputar_desktop::{CHIMES, Config, Profile, Queue, Schedule, import_legacy};
 use std::path::PathBuf;
 
@@ -140,14 +137,14 @@ impl Panel {
             })
             .detach();
             cx.observe_window_appearance(window, |panel, w, cx| {
-                panel.sync_time_theme(w, cx);
+                panel.sync_ui_theme(w, cx);
                 cx.notify();
             })
             .detach();
         }
         panel
     }
-    fn sync_time_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_ui_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = match self.model.read(cx).config.settings.theme.as_str() {
             "dark" => true,
             "light" => false,
@@ -156,19 +153,10 @@ impl Panel {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        if Theme::global(cx).mode.is_dark() != dark {
-            Theme::change(
-                if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-                Some(window),
-                cx,
-            );
-        }
+        crate::ui::sync_kit_theme(dark, cx);
     }
     fn sync_schedule_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ui_theme(window, cx);
         let model = self.model.read(cx);
         if model.page != Page::Edit {
             self.schedule_time = None;
@@ -180,7 +168,6 @@ impl Panel {
             .as_ref()
             .is_some_and(|editor| editor.revision == revision)
         {
-            self.sync_time_theme(window, cx);
             return;
         }
         // Ordinary drafts have minute precision. Preserve explicit seconds in
@@ -218,7 +205,6 @@ impl Panel {
             revision,
             _change: change,
         });
-        self.sync_time_theme(window, cx);
     }
 }
 pub struct Model {
@@ -227,6 +213,8 @@ pub struct Model {
     pub player: Player,
     pub page: Page,
     pub draft: Schedule,
+    // View only: never persisted or passed to the scheduler.
+    pub inspected: Option<String>,
     pub name: Entity<TextInput>,
     draft_revision: u64,
     pub now: Option<Queue>,
@@ -261,6 +249,7 @@ impl Model {
             player,
             page: Page::Schedules,
             draft: Schedule::default(),
+            inspected: None,
             name: input::field("Nama jadwal / Schedule name", "", cx),
             draft_revision: 0,
             phrase: input::field("Teks pengumuman / Announcement text", "", cx),
@@ -279,6 +268,12 @@ impl Model {
             busy: false,
             dialog_open: false,
             speech_tx,
+        }
+    }
+    pub fn inspect(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.page == Page::Schedules && self.config.schedules.iter().any(|s| s.id == id) {
+            self.inspected = Some(id.to_owned());
+            cx.notify();
         }
     }
     pub fn id(&self) -> bool {
@@ -514,7 +509,11 @@ impl Model {
                 }
             }
             New => self.edit(Schedule::default(), cx),
-            Edit(i) => self.edit(sched(i)?, cx),
+            Edit(i) => {
+                let schedule = sched(i)?;
+                self.inspected = Some(schedule.id.clone());
+                self.edit(schedule, cx);
+            }
             Duplicate(i) => self.edit(sched(i)?.duplicate(), cx),
             Remove(i) => {
                 let old = sched(i)?;
@@ -655,7 +654,9 @@ impl Model {
                         "Add media or disable this schedule."
                     )
                 );
+                let id = schedule.id.clone();
                 self.change(|c| c.save_schedule(schedule))?;
+                self.inspected = Some(id);
                 self.page = crate::desktop::Page::Schedules;
                 self.feedback(self.t("Jadwal disimpan.", "Schedule saved."), false);
             }
