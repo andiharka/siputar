@@ -201,6 +201,8 @@ pub struct Panel {
     pub(crate) recording_focus_target: Option<PathBuf>,
     pub(crate) recording_reveal_serial: Option<u64>,
     pub media_queue_scroll: ScrollHandle,
+    pub(crate) mini_queue_scroll: ScrollHandle,
+    pub(crate) mini_queue_track: Option<(String, usize)>,
     pub feedback_pulse: FeedbackPulse,
     pub recording_feedback: Option<PathBuf>,
     seen_media_stage: u64,
@@ -287,6 +289,8 @@ impl Panel {
             recording_focus_target: None,
             recording_reveal_serial: None,
             media_queue_scroll: ScrollHandle::new(),
+            mini_queue_scroll: ScrollHandle::new(),
+            mini_queue_track: None,
             feedback_pulse: FeedbackPulse::default(),
             recording_feedback: None,
             seen_media_stage,
@@ -336,7 +340,12 @@ impl Panel {
             panel.speech_placeholder = Some(placeholder);
         }
         if kind == PanelKind::Mini {
-            cx.observe(&model, |_, _, cx| cx.notify()).detach();
+            panel.sync_ui_theme(window, cx);
+            cx.observe_in(&model, window, |panel, _, w, cx| {
+                panel.sync_ui_theme(w, cx);
+                cx.notify();
+            })
+            .detach();
         } else {
             panel.sync_schedule_editor(window, cx);
             if kind == PanelKind::Schedule {
@@ -363,12 +372,12 @@ impl Panel {
                 cx.notify();
             })
             .detach();
-            cx.observe_window_appearance(window, |panel, w, cx| {
-                panel.sync_ui_theme(w, cx);
-                cx.notify();
-            })
-            .detach();
         }
+        cx.observe_window_appearance(window, |panel, w, cx| {
+            panel.sync_ui_theme(w, cx);
+            cx.notify();
+        })
+        .detach();
         panel
     }
     fn sync_feedback_motion(&mut self, window: &Window, cx: &App) {
@@ -565,7 +574,7 @@ impl Panel {
         for schedule in schedules {
             self.row_focus
                 .entry(schedule.id.clone())
-                .or_insert_with(|| cx.focus_handle());
+                .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
         }
     }
     fn sync_track_volume(&mut self, window: &mut Window, cx: &mut Context<Self>) {

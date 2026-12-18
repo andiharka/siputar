@@ -6,11 +6,13 @@ segmented TimeField, and preserves SIPUTAR's native scheduling and playback.
 
 ## Schedules and their detail window
 
-The dashboard has one full-width schedule list with prominent time and the
-status underneath it. Play Now, Duplicate and Delete stay in each card's top
-right. Activate a schedule title to open the native summary window used for
-new schedules; status and Add Media are available there. Choose
-the pencil beside its name or select **Time**, **Days**, **Playlist repeat**,
+The dashboard has one full-width schedule list with prominent times and the
+status underneath. The Today / All days filter sits beside Add Schedule in the
+header, above the next scheduled run. On each card, Play now spans both action
+columns above the Duplicate and Delete icons. Activate a schedule title to
+open the native summary window used for new schedules. Status and Add Media
+are available there. Choose the pencil beside its name or select **Time**,
+**Days**, **Playlist repeat**,
 **Reminders**, or its **On/Off** badge to edit just that attribute. Choose
 **Add Media** under the media list to choose or drop several local audio/video
 files into the same zone, or add a built-in sound. Unsupported files and folders
@@ -43,10 +45,16 @@ In each schedule card, the label underneath the time normally shows whether
 the schedule is enabled. The card for the current schedule replaces that
 label with Playing or Playback paused, then restores the enabled/disabled
 label after Stop or completion. It does not add a row or change any scheduling
-settings. The dashboard and Mini Player transport still label playback Active
-only while playing. A small decorative indicator animates only during
-playback and holds still when the operating system requests reduced motion.
-It is not a sound level meter.
+settings. The dashboard labels playback Active while media is playing. The
+Mini Player shows Playing or Paused beside the schedule name. Its decorative
+indicator moves during playback and holds still with reduced motion.
+
+The Mini Player shows elapsed time and duration beneath the track and repeat
+details. The progress bar is read-only. Use Restart, Pause/Resume, Skip track,
+or Stop in the compact transport row. The five-second seek buttons are on the
+dashboard. The playlist reveals the active row when playback changes tracks,
+and it can be scrolled independently. Focus the playlist and use the arrow
+keys or Home and End to scroll with the keyboard.
 
 ## Dependencies and skills
 

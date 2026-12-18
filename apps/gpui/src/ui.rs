@@ -223,6 +223,7 @@ pub fn bindings(cx: &mut App) {
 const PRIMARY: u32 = 0xa32ec0;
 const PRIMARY_HOVER: u32 = 0x7b2b8d;
 const PRIMARY_ACTIVE: u32 = 0x631f76;
+const SCHEDULE_ROW_TITLE_HEIGHT: f32 = 28.;
 
 #[derive(Clone, Copy)]
 struct FileChooserInk {
@@ -490,6 +491,7 @@ struct Ui<'a, 'b> {
     row_focus: &'a std::collections::HashMap<String, FocusHandle>,
     list_scroll: &'a ScrollHandle,
     media_queue_scroll: &'a ScrollHandle,
+    mini_queue_scroll: &'a ScrollHandle,
     feedback_pulse: &'a FeedbackPulse,
     recording_feedback: Option<&'a std::path::Path>,
     credit_focus: &'a FocusHandle,
@@ -851,36 +853,58 @@ impl Ui<'_, '_> {
         self.feedback_with_inset(12.)
     }
     fn feedback_with_inset(&self, inset: f32) -> Div {
+        self.feedback_bar(inset, false)
+    }
+    fn feedback_bar(&self, inset: f32, compact: bool) -> Div {
         let mut r = div().flex_none();
         if let Some((message, failed)) = &self.m.feedback {
+            let message = if *failed {
+                format!(
+                    "{}: {message}",
+                    self.t("Perlu perhatian", "Attention needed")
+                )
+            } else {
+                message.clone()
+            };
+            let retry = *failed && self.m.retry.is_some() && self.m.now.is_none();
+            let stack_actions = compact && retry;
             r = r.child(
                 line()
                     .px(px(inset))
                     .py_2()
                     .bg(rgb(self.ink.card))
+                    .when(stack_actions, |bar| bar.flex_col().items_stretch())
                     .child(
                         flex()
+                            .id("playback-feedback-message")
+                            .when(stack_actions, |message| message.flex_none())
                             .text_sm()
-                            .line_clamp(3)
+                            .line_clamp(if compact && !stack_actions { 2 } else { 3 })
+                            .when(compact, |message| message.text_ellipsis())
                             .text_color(rgb(if *failed {
                                 self.ink.alarm
                             } else {
                                 self.ink.accent
                             }))
-                            .child(if *failed {
-                                format!(
-                                    "{}: {message}",
-                                    self.t("Perlu perhatian", "Attention needed")
-                                )
-                            } else {
-                                message.clone()
-                            }),
+                            .when(compact, |text| {
+                                let full = message.clone();
+                                text.aria_label(full.clone()).tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(full.clone())
+                                        .build(window, cx)
+                                })
+                            })
+                            .child(message),
                     )
-                    .when(
-                        *failed && self.m.retry.is_some() && self.m.now.is_none(),
-                        |r| r.child(self.button(self.t("Ulangi", "Retry"), A::Retry, false)),
-                    )
-                    .child(self.button(self.t("Tutup", "Dismiss"), A::Dismiss, false)),
+                    .child(
+                        line()
+                            .flex_none()
+                            .flex_nowrap()
+                            .when(stack_actions, |actions| actions.justify_end())
+                            .when(retry, |r| {
+                                r.child(self.button(self.t("Ulangi", "Retry"), A::Retry, false))
+                            })
+                            .child(self.button(self.t("Tutup", "Dismiss"), A::Dismiss, false)),
+                    ),
             );
         }
         r
@@ -1048,7 +1072,10 @@ impl Ui<'_, '_> {
                 .to_owned()
         };
         line()
-            .gap_2()
+            .flex_nowrap()
+            .border_t_1()
+            .border_color(rgb(self.ink.border))
+            .pt_2()
             .child(
                 svg()
                     .path("icons/tabler-clock.svg")
@@ -1063,69 +1090,70 @@ impl Ui<'_, '_> {
             .child(flex().truncate().text_sm().child(text))
     }
     fn dashboard_schedule_actions(&self, index: usize, schedule: &Schedule) -> Stateful<Div> {
+        let play = self.t("Putar sekarang", "Play now");
+        let icon_button = |id, label, icon, action| {
+            self.icon_action_button(id, label, icon, action)
+                .accessibility_label(format!("{label} · {}", schedule.title()))
+                .small()
+                .w_full()
+        };
         let duplicate = self.t("Duplikat", "Duplicate");
         let delete = self.t("Hapus", "Delete");
-        line()
+        stack()
             .id(format!("schedule-commands-{}", schedule.id))
             .flex_none()
-            .flex_nowrap()
+            .w(px(146.))
             .gap_1()
             .child(
-                self.command(
-                    "row-play",
-                    self.t("Putar sekarang", "Play now"),
-                    A::Play(index),
-                    !schedule.media.is_empty(),
-                )
-                .accessibility_label(format!(
-                    "{} · {}",
-                    self.t("Putar sekarang", "Play now"),
-                    schedule.title()
-                ))
-                .icon(tabler("icons/tabler-player-play.svg"))
-                .ghost(),
+                self.command("row-play", play, A::Play(index), !schedule.media.is_empty())
+                    .accessibility_label(format!("{play} · {}", schedule.title()))
+                    .icon(tabler("icons/tabler-player-play.svg"))
+                    .custom(
+                        ButtonCustomVariant::new(self.cx)
+                            .color(rgb(self.ink.accent).into())
+                            .foreground(rgb(self.ink.accent).into())
+                            .hover(rgb(self.ink.hover).into())
+                            .active(rgb(self.ink.surface).into()),
+                    )
+                    .w_full()
+                    .h(px(SCHEDULE_ROW_TITLE_HEIGHT)),
             )
-            .child(self.dashboard_action_icon(
-                "row-copy",
-                duplicate,
-                schedule.title(),
-                "icons/tabler-copy.svg",
-                A::Duplicate(index),
-            ))
-            .child(self.dashboard_action_icon(
-                "row-delete",
-                delete,
-                schedule.title(),
-                "icons/tabler-trash.svg",
-                A::Remove(index),
-            ))
-    }
-
-    fn dashboard_action_icon(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        schedule: &str,
-        icon: &'static str,
-        action: A,
-    ) -> Stateful<Div> {
-        // SIPUTAR does not use Kit's window Root. Paint these tooltips through
-        // native GPUI instead, while keeping Kit's keyboard and focus behavior.
-        div()
-            .id(id)
-            .flex_none()
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
-            })
             .child(
-                Button::new("icon")
-                    .small()
-                    .ghost()
-                    .icon(tabler(icon))
-                    .accessibility_label(format!("{label} · {schedule}"))
-                    .on_click(self.cx.listener(move |p, _, _, cx| {
-                        p.model.update(cx, |m, cx| m.act(action, cx));
-                    })),
+                line()
+                    .flex_nowrap()
+                    .gap_1()
+                    .child(
+                        flex().child(
+                            self.button_hint(
+                                "row-copy",
+                                duplicate,
+                                icon_button(
+                                    "copy",
+                                    duplicate,
+                                    "icons/tabler-copy.svg",
+                                    A::Duplicate(index),
+                                )
+                                .outline(),
+                            )
+                            .w_full(),
+                        ),
+                    )
+                    .child(
+                        flex().child(
+                            self.button_hint(
+                                "row-delete",
+                                delete,
+                                icon_button(
+                                    "delete",
+                                    delete,
+                                    "icons/tabler-trash.svg",
+                                    A::Remove(index),
+                                )
+                                .danger(),
+                            )
+                            .w_full(),
+                        ),
+                    ),
             )
     }
 
@@ -1146,7 +1174,7 @@ impl Ui<'_, '_> {
             ScheduleState::Playing => self.ink.accent,
         };
         stack()
-            .gap_1()
+            .gap_0()
             .w(px(124.))
             .flex_none()
             .child(
@@ -1154,10 +1182,11 @@ impl Ui<'_, '_> {
                     .flex()
                     .items_baseline()
                     .gap_0()
+                    .h(px(SCHEDULE_ROW_TITLE_HEIGHT))
                     .whitespace_nowrap()
                     .child(
                         self.mono(minutes)
-                            .text_size(px(28.))
+                            .text_size(px(SCHEDULE_ROW_TITLE_HEIGHT))
                             .line_height(relative(1.0))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
@@ -1178,6 +1207,7 @@ impl Ui<'_, '_> {
                     .whitespace_nowrap()
                     .child(
                         self.note(self.dashboard_state_label(state))
+                            .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(color)),
                     )
@@ -1681,22 +1711,23 @@ impl Ui<'_, '_> {
             )
     }
 
-    fn transport_command(
+    fn icon_action_button(
         &self,
         id: &'static str,
         label: &'static str,
         icon: &'static str,
         action: A,
-    ) -> Stateful<Div> {
-        let button = Button::new(id)
-            .small()
+    ) -> Button {
+        Button::new(id)
             .icon(tabler(icon))
             .accessibility_label(label)
-            .when(!matches!(action, A::Pause), |button| button.ghost())
             .on_click(
                 self.cx
                     .listener(move |p, _, _, cx| p.model.update(cx, |m, cx| m.act(action, cx))),
-            );
+            )
+    }
+
+    fn button_hint(&self, id: &'static str, label: &'static str, button: Button) -> Stateful<Div> {
         // This app deliberately retains its own root. Use GPUI's per-window
         // tooltip host: Kit Button's managed hints require a Kit Root overlay.
         div()
@@ -1706,6 +1737,20 @@ impl Ui<'_, '_> {
                 gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
             })
             .child(button)
+    }
+
+    fn transport_command(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: &'static str,
+        action: A,
+    ) -> Stateful<Div> {
+        let button = self
+            .icon_action_button(id, label, icon, action)
+            .small()
+            .when(!matches!(action, A::Pause), |button| button.ghost());
+        self.button_hint(id, label, button)
     }
     fn main_transport(&self, layout: DashboardLayout) -> Div {
         let mut dock = stack()
@@ -1910,9 +1955,10 @@ impl Ui<'_, '_> {
             .id("schedule-scope")
             .role(gpui::Role::Group)
             .aria_label(self.t("Filter jadwal berdasarkan hari", "Filter schedules by day"))
-            .w_full()
+            .flex_none()
             .child(
                 line()
+                    .flex_nowrap()
                     .p(px(2.))
                     .gap(px(2.))
                     .rounded_md()
@@ -1947,30 +1993,34 @@ impl Ui<'_, '_> {
             "{count} {}",
             self.t("jadwal", if count == 1 { "schedule" } else { "schedules" })
         );
+        let header_actions = line()
+            .flex_none()
+            .flex_nowrap()
+            .gap_3()
+            .child(self.schedule_scope_control())
+            .child(
+                self.command(
+                    "list-new",
+                    self.t("Tambah Jadwal", "Add Schedule"),
+                    A::New,
+                    true,
+                )
+                .icon(tabler("icons/tabler-plus.svg"))
+                .primary()
+                .h(px(38.)),
+            );
         let mut root = dashboard_page(layout)
             .id("schedule-list")
             .track_scroll(self.list_scroll)
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .child(
-                self.dashboard_heading(
-                    self.t("Jadwal", "Schedules"),
-                    count_label,
-                    Some(
-                        self.command(
-                            "list-new",
-                            self.t("Tambah Jadwal", "Add Schedule"),
-                            A::New,
-                            true,
-                        )
-                        .icon(tabler("icons/tabler-plus.svg"))
-                        .primary(),
-                    ),
-                ),
-            )
-            .child(self.next_schedule())
-            .child(self.schedule_scope_control());
+            .child(self.dashboard_heading_with(
+                self.t("Jadwal", "Schedules"),
+                count_label,
+                Some(header_actions.into_any_element()),
+            ))
+            .child(self.next_schedule());
         if schedules.is_empty() {
             return root
                 .child(self.rule())
@@ -2036,7 +2086,8 @@ impl Ui<'_, '_> {
                 .flex_1()
                 .items_start()
                 .gap_3()
-                .p_2()
+                .px_2()
+                .py_1()
                 .min_w(px(0.))
                 .border_1()
                 .rounded_md()
@@ -2045,10 +2096,14 @@ impl Ui<'_, '_> {
                 .focus_visible(move |state| state.border_color(rgb(focus)))
                 .child(self.dashboard_schedule_clock(schedule, state))
                 .child(
-                    flex()
+                    stack()
+                        .flex_1()
+                        .gap_0()
+                        .line_height(px(18.))
                         .child(
                             div()
                                 .truncate()
+                                .h(px(SCHEDULE_ROW_TITLE_HEIGHT))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(16.))
                                 .child(schedule.title().to_owned()),
@@ -2076,7 +2131,7 @@ impl Ui<'_, '_> {
                     .child(title)
                     .child(
                         div()
-                            .pt_2()
+                            .pt(px(5.))
                             .pr_1()
                             .flex_none()
                             .child(self.dashboard_schedule_actions(i, schedule)),
@@ -3964,26 +4019,19 @@ impl Ui<'_, '_> {
             .child(self.speech_library(wide))
     }
 
-    fn mini_playback_badge(&self, activity: PlaybackActivity) -> Stateful<Div> {
-        let (label, glyph, fill, ink) = match activity {
-            PlaybackActivity::Playing => (
-                self.t("Diputar", "Playing"),
-                "icons/tabler-player-play.svg",
-                self.ink.running_bg,
-                self.ink.running_fg,
-            ),
-            PlaybackActivity::Paused => (
+    fn mini_playback_badge(&self) -> Stateful<Div> {
+        let (label, fill, ink) = if self.m.paused {
+            (
                 self.t("Dijeda", "Paused"),
-                "icons/tabler-player-pause.svg",
                 self.ink.paused_bg,
                 self.ink.paused_fg,
-            ),
-            PlaybackActivity::Idle => (
-                self.t("Tidak aktif", "Idle"),
-                "icons/tabler-player-stop.svg",
-                self.ink.bg,
-                self.ink.muted,
-            ),
+            )
+        } else {
+            (
+                self.t("Diputar", "Playing"),
+                self.ink.running_bg,
+                self.ink.running_fg,
+            )
         };
         div()
             .id("mini-playback-badge")
@@ -4000,21 +4048,22 @@ impl Ui<'_, '_> {
             .text_color(rgb(ink))
             .text_size(px(11.))
             .font_weight(FontWeight::SEMIBOLD)
-            .when(activity.active(), |badge| {
-                badge.child(self.playback_equalizer())
-            })
-            .when(!activity.active(), |badge| {
-                badge.child(svg().path(glyph).size(px(12.)).flex_none())
+            .child(if self.m.paused {
+                div().flex_none().child(
+                    svg()
+                        .path("icons/tabler-player-pause.svg")
+                        .size(px(12.))
+                        .text_color(rgb(ink)),
+                )
+            } else {
+                self.playback_equalizer()
             })
             .child(label)
     }
 
-    fn mini_transport(&self, q: &Queue) -> Div {
-        let (ms, total) = self.m.progress;
-        let total = total.filter(|total| *total > 0);
-        let elapsed = stamp(ms);
-        let duration = total.map(stamp).unwrap_or_else(|| "--:--".into());
-        let paused = self.m.paused;
+    fn mini_track(&self, q: &Queue) -> Div {
+        let title = q.track().title();
+        let schedule = q.schedule.title();
         let mut context = format!(
             "{} {} / {}",
             self.t("Media", "Track"),
@@ -4043,27 +4092,108 @@ impl Ui<'_, '_> {
                 passes
             ));
         }
-        let controls = div()
+
+        stack()
+            .gap_1()
+            .child(
+                div()
+                    .id("mini-track-title")
+                    .aria_label(title.to_owned())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(19.))
+                    .line_height(px(23.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(title.to_owned()),
+            )
+            .child(
+                line()
+                    .flex_nowrap()
+                    .justify_between()
+                    .child(
+                        self.note(schedule.to_owned())
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate(),
+                    )
+                    .child(self.mini_playback_badge()),
+            )
+            .child(self.note(context).text_size(px(11.)))
+    }
+
+    fn mini_timeline(&self) -> Div {
+        let (position, total) = self.m.progress;
+        let total = total.filter(|total| *total > 0);
+        let elapsed = stamp(position);
+        let duration = total.map(stamp).unwrap_or_else(|| "—".into());
+        let timeline = div()
+            .id("mini-timeline")
+            .role(gpui::Role::ProgressIndicator)
+            .aria_label(self.t("Progres pemutaran", "Playback progress"))
+            .aria_value(format!("{elapsed} / {duration}"))
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(rgb(self.ink.border))
+            .when_some(total, |bar, total| {
+                let position = position.min(total);
+                bar.aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(total as f64)
+                    .aria_numeric_value(position as f64)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(rgb(self.ink.accent))
+                            .w(relative(position as f32 / total as f32)),
+                    )
+            });
+
+        stack().gap_1().child(timeline).child(
+            line()
+                .justify_between()
+                .child(self.mono(elapsed).text_size(px(11.)))
+                .child(
+                    self.mono(duration)
+                        .text_size(px(11.))
+                        .text_color(rgb(self.ink.muted)),
+                ),
+        )
+    }
+
+    fn mini_command(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: &'static str,
+        action: A,
+    ) -> Stateful<Div> {
+        let button = self.icon_action_button(id, label, icon, action);
+        let button = match action {
+            A::Pause => button.primary().label(label).h(px(42.)).min_w(px(104.)),
+            A::Stop => button.outline().label(label).small().h(px(34.)),
+            _ => button.ghost().size(px(34.)),
+        };
+        self.button_hint(id, label, button)
+    }
+
+    fn mini_transport(&self) -> Stateful<Div> {
+        let paused = self.m.paused;
+        div()
             .id("mini-transport")
             .role(gpui::Role::Group)
             .aria_label(self.t("Kontrol pemutaran", "Playback controls"))
             .flex()
-            .justify_center()
             .items_center()
-            .gap_2()
-            .child(self.transport_command(
+            .justify_center()
+            .gap_1()
+            .child(self.mini_command(
                 "mini-restart",
                 self.t("Mulai ulang media", "Restart track"),
                 "icons/tabler-rotate-clockwise.svg",
                 A::Restart,
             ))
-            .child(self.transport_command(
-                "mini-back",
-                self.t("Mundur lima detik", "Back five seconds"),
-                "icons/tabler-rewind-backward-5.svg",
-                A::Seek(-5),
-            ))
-            .child(self.transport_command(
+            .child(self.mini_command(
                 "mini-play-pause",
                 if paused {
                     self.t("Lanjutkan", "Resume")
@@ -4077,128 +4207,69 @@ impl Ui<'_, '_> {
                 },
                 A::Pause,
             ))
-            .child(self.transport_command(
-                "mini-forward",
-                self.t("Maju lima detik", "Forward five seconds"),
-                "icons/tabler-rewind-forward-5.svg",
-                A::Seek(5),
-            ))
-            .child(self.transport_command(
+            .child(self.mini_command(
                 "mini-next",
                 self.t("Lewati media", "Skip track"),
                 "icons/tabler-player-skip-forward.svg",
                 A::Next,
             ))
             .child(
-                self.transport_command(
-                    "mini-stop",
-                    self.t("Hentikan", "Stop"),
-                    "icons/tabler-player-stop.svg",
-                    A::Stop,
-                )
-                .aria_keyshortcuts(if cfg!(target_os = "macos") {
-                    "Meta+."
-                } else {
-                    "Control+."
-                }),
-            );
-        stack()
-            .gap_3()
-            .p_3()
-            .flex_none()
-            .border_1()
-            .border_color(rgb(self.ink.border))
-            .rounded_lg()
-            .bg(rgb(self.ink.card))
-            .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_none()
+                    .ml_2()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(rgb(self.ink.border))
                     .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .size(px(40.))
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(self.ink.surface))
-                            .child(
-                                svg()
-                                    .path("icons/tabler-music.svg")
-                                    .size(px(19.))
-                                    .text_color(rgb(self.ink.accent)),
-                            ),
-                    )
-                    .child(
-                        stack()
-                            .flex_1()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("mini-track-title")
-                                    .aria_label(q.track().title().to_owned())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(16.))
-                                    .truncate()
-                                    .child(q.track().title().to_owned()),
-                            )
-                            .child(
-                                self.note(q.schedule.title().to_owned())
-                                    .text_size(px(12.))
-                                    .truncate(),
-                            ),
+                        self.mini_command(
+                            "mini-stop",
+                            self.t("Hentikan", "Stop"),
+                            "icons/tabler-player-stop.svg",
+                            A::Stop,
+                        )
+                        .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                            "Meta+."
+                        } else {
+                            "Control+."
+                        }),
                     ),
             )
-            .child(
-                stack()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(self.mono(elapsed).text_size(px(11.)))
-                            .child(
-                                self.note(context)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(11.))
-                                    .text_center()
-                                    .truncate(),
-                            )
-                            .child(
-                                self.mono(duration)
-                                    .text_size(px(11.))
-                                    .text_color(rgb(self.ink.muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(self.ink.surface))
-                            .when_some(total, |bar, total| {
-                                bar.child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(rgb(self.ink.accent))
-                                        .w(relative((ms as f32 / total as f32).min(1.))),
-                                )
-                            }),
-                    ),
-            )
-            .child(controls)
     }
 
     fn mini_queue(&self, q: &Queue) -> Div {
         let playlist = self.t("Daftar putar", "Playlist");
         let count = q.schedule.media.len();
-        let mut rows = stack().gap_1().pb_2();
+        let handle = self.mini_queue_scroll.clone();
+        let focus = self.ink.focus;
+        let mut rows = stack()
+            .id("mini-queue")
+            .role(gpui::Role::List)
+            .aria_label(playlist)
+            .size_full()
+            .min_h(px(0.))
+            .gap_1()
+            .pr(px(10.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .overflow_y_scroll()
+            .track_scroll(self.mini_queue_scroll)
+            .tab_index(0)
+            .focus_visible(move |list| list.border_color(rgb(focus)))
+            .on_key_down(move |event, window, cx| {
+                let mut offset = handle.offset();
+                let bottom = -handle.max_offset().y;
+                offset.y = match event.keystroke.key.as_str() {
+                    "up" => (offset.y + px(36.)).min(px(0.)),
+                    "down" => (offset.y - px(36.)).max(bottom),
+                    "home" => px(0.),
+                    "end" => bottom,
+                    _ => return,
+                };
+                handle.set_offset(offset);
+                window.refresh();
+                cx.stop_propagation();
+            });
         for (i, item) in q.schedule.media.iter().enumerate() {
             let current = i == q.index;
             let label = match (current, self.m.paused) {
@@ -4219,9 +4290,10 @@ impl Ui<'_, '_> {
                     .role(gpui::Role::ListItem)
                     .aria_label(accessible)
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
-                    .h(px(33.))
+                    .h(px(32.))
                     .px_2()
                     .rounded_md()
                     .when(current, |row| row.bg(rgb(self.ink.surface)))
@@ -4287,7 +4359,7 @@ impl Ui<'_, '_> {
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
+                            .text_size(px(13.))
                             .child(playlist),
                     )
                     .child(
@@ -4300,37 +4372,32 @@ impl Ui<'_, '_> {
                     ),
             )
             .child(
-                scroll("queue", rows)
-                    .role(gpui::Role::List)
-                    .aria_label(playlist),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(rows)
+                    .child(Scrollbar::vertical(self.mini_queue_scroll).viewport_from_layout()),
             )
     }
 
     fn mini(&self) -> Div {
-        let activity = PlaybackActivity::from_queue(self.m.now.is_some(), self.m.paused);
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(img("brand/siputar.png").size(px(22.)).flex_none())
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.))
-                            .child(self.t("Pemutar mini", "Mini-player")),
-                    ),
-            )
-            .child(self.mini_playback_badge(activity));
-        let root = stack().flex_1().min_h(px(0.)).gap_2().p_3().child(header);
+        let root = stack().flex_1().min_h(px(0.)).gap_2().p_3();
         if let Some(q) = self.m.now.as_ref() {
-            root.child(self.mini_transport(q)).child(self.mini_queue(q))
+            root.child(
+                stack()
+                    .flex_none()
+                    .gap_3()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(self.ink.border))
+                    .bg(rgb(self.ink.card))
+                    .child(self.mini_track(q))
+                    .child(self.mini_timeline())
+                    .child(self.mini_transport()),
+            )
+            .child(self.mini_queue(q))
         } else {
             root.child(
                 stack()
@@ -4391,6 +4458,20 @@ impl Render for Panel {
             self.sync_row_focus(cx);
         }
         let m = self.model.read(cx);
+        if self.kind == PanelKind::Mini {
+            let track = m.now.as_ref().map(|q| (q.schedule.id.as_str(), q.index));
+            let previous = self
+                .mini_queue_track
+                .as_ref()
+                .map(|(id, index)| (id.as_str(), *index));
+            // Progress ticks, pause and repeats keep the user's scroll position.
+            if track != previous {
+                if let Some((_, index)) = track {
+                    self.mini_queue_scroll.scroll_to_item(index);
+                }
+                self.mini_queue_track = track.map(|(id, index)| (id.to_owned(), index));
+            }
+        }
         let dark = match m.config.settings.theme.as_str() {
             "light" => false,
             "dark" => true,
@@ -4409,6 +4490,7 @@ impl Render for Panel {
             row_focus: &self.row_focus,
             list_scroll: &self.list_scroll,
             media_queue_scroll: &self.media_queue_scroll,
+            mini_queue_scroll: &self.mini_queue_scroll,
             feedback_pulse: &self.feedback_pulse,
             recording_feedback: self.recording_feedback.as_deref(),
             credit_focus: &self.credit_focus,
@@ -4471,7 +4553,7 @@ impl Render for Panel {
                 p.model.update(cx, |m, cx| m.act(A::Stop, cx))
             }));
         match self.kind {
-            PanelKind::Mini => base.child(ui.feedback()).child(ui.mini()),
+            PanelKind::Mini => base.child(ui.feedback_bar(12., true)).child(ui.mini()),
             PanelKind::Schedule => {
                 if matches!(m.schedule_view, ScheduleView::Closed) {
                     return base;
